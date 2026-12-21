@@ -1722,7 +1722,9 @@ export class TdxApiClient {
           .slice(0, 10)
           .map((p: any) => {
             const rawId = String(p.id);
-            const paddedId = `TPE${rawId.padStart(4, '0')}`;
+            const paddedId = rawId.toUpperCase().startsWith('TPE')
+              ? rawId.toUpperCase()
+              : `TPE${rawId.padStart(4, '0')}`;
             const avail = availMap.get(rawId) || availMap.get(paddedId);
             const coords = this.twd97ToWgs84(Number(p.tw97x || 0), Number(p.tw97y || 0));
             const fareDesc = p.payex || '';
