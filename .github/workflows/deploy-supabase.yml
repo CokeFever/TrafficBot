@@ -32,15 +32,15 @@ jobs:
           supabase link --project-ref $SUPABASE_PROJECT_ID
           
           # Push database migrations
-          supabase db push
+          supabase db push --linked --yes
           
           # Deploy Edge Functions
-          supabase functions deploy telegram-webhook --no-verify-jwt
-          supabase functions deploy line-webhook --no-verify-jwt
-          supabase functions deploy daily-report --no-verify-jwt
-          # MCP server for Gemini Spark. --no-verify-jwt because Gemini calls it
-          # without a Supabase JWT; auth is handled by the function's own OAuth 2.1 layer.
-          supabase functions deploy mcp-server --no-verify-jwt
+          supabase functions deploy telegram-webhook --no-verify-jwt --yes
+          supabase functions deploy line-webhook --no-verify-jwt --yes
+          supabase functions deploy daily-report --no-verify-jwt --yes
+          # MCP server: --no-verify-jwt because clients call it without a Supabase JWT;
+          # auth/trial is handled by the function's own auth-trial layer.
+          supabase functions deploy mcp-server --no-verify-jwt --yes
 
       - name: Ensure Telegram webhook is registered
         if: success()
