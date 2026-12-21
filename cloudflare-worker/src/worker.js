@@ -168,6 +168,12 @@ function renderTrafficPortalHtml() {
       <button class="btn" onclick="copyText('https://mcp.ixo.app/traffic/mcp', this)">複製 URL</button>
     </div>
     <p class="note">支援任意地點名稱（如「台北體育館」）、座標 <code>lat,lon</code>、Google Maps 短網址 (<code>maps.app.goo.gl</code>) 與 Apple Maps 連結，預設搜尋方圓 1 公里。</p>
+    <div style="margin-top:16px;">
+      <p style="margin:0 0 8px; font-size:13.5px; color:var(--text);"><strong>一鍵複製給 AI Agent（如 Muse / Duet）的連線指令：</strong></p>
+      <pre id="trialPrompt">請幫我連接公開的 Streamable HTTP MCP Server：https://mcp.ixo.app/traffic/mcp
+先做連線測試並列出所有可用工具，確認可用後存成可重複使用的技能（名稱：「台灣停車與交通」）。</pre>
+      <button class="btn" onclick="copyText(document.getElementById('trialPrompt').textContent, this)">複製連線 Prompt</button>
+    </div>
   </div>
 
   <div class="card">
@@ -197,7 +203,10 @@ function renderTrafficPortalHtml() {
     </form>
     <div id="resultMsg" class="msg"></div>
     <div id="tokenOutput" style="display:none; margin-top:14px;">
-      <p style="margin:0 0 8px; font-size:13.5px;">請將以下設定加入您的 MCP Client：</p>
+      <p style="margin:0 0 8px; font-size:13.5px;"><strong>給 Muse / Duet 等對話式 AI Agent 的連線指令（含專屬 Token）：</strong></p>
+      <pre id="personalPrompt"></pre>
+      <button class="btn" onclick="copyText(document.getElementById('personalPrompt').textContent, this)">複製專屬 Prompt</button>
+      <p style="margin:16px 0 8px; font-size:13.5px;"><strong>或加入 MCP Client 設定檔（JSON）：</strong></p>
       <pre id="configJson"></pre>
       <button class="btn" onclick="copyText(document.getElementById('configJson').textContent, this)">複製設定 JSON</button>
     </div>
@@ -250,6 +259,11 @@ document.getElementById('bindForm').addEventListener('submit', async (e) => {
           }
         }
       };
+      const promptText =
+        '請幫我連接外部的 Streamable HTTP MCP Server，先做連線測試並列出所有可用工具後存成可重複使用的技能（名稱：「台灣停車與交通」）：\\n' +
+        '- MCP URL: ' + data.mcp_url + '\\n' +
+        '- HTTP Header: Authorization: ' + data.auth_header;
+      document.getElementById('personalPrompt').textContent = promptText;
       document.getElementById('configJson').textContent = JSON.stringify(snippet, null, 2);
       out.style.display = 'block';
     }
