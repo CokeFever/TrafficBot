@@ -1720,31 +1720,65 @@ export class TdxApiClient {
     });
 
     if (matches.length > 0) {
+      // Enrich Taipei static metadata from TCMSV_alldesc (24h cached) when TDX CarPark/City lacks coords/address/fare
+      const tcmsvDescMap = new Map<string, any>();
+      if (city === 'Taipei') {
+        try {
+          const descRes = await withTdxCache('tcmsv:desc', 86400, async () => {
+            const res = await fetch('https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_alldesc.json');
+            if (!res.ok) return [] as any[];
+            const json = await res.json();
+            return json.data?.park || [];
+          });
+          for (const p of descRes.data) {
+            const rawId = String(p.id || '');
+            if (rawId) {
+              tcmsvDescMap.set(rawId, p);
+              const padded = rawId.toUpperCase().startsWith('TPE')
+                ? rawId.toUpperCase()
+                : `TPE${rawId.padStart(4, '0')}`;
+              tcmsvDescMap.set(padded, p);
+            }
+          }
+        } catch {
+          // Ignore enrichment error
+        }
+      }
+
       return matches.slice(0, 10).map((a) => {
         const st = staticMap.get(a.CarParkID);
+        const td = tcmsvDescMap.get(String(a.CarParkID).toUpperCase()) || tcmsvDescMap.get(String(a.CarParkID));
         const pos = a.CarParkPosition || st?.CarParkPosition || st?.Position;
+        let lat = pos?.PositionLat || 0;
+        let lon = pos?.PositionLon || 0;
+        if ((!lat || !lon) && td?.tw97x && td?.tw97y) {
+          const wgs = this.twd97ToWgs84(Number(td.tw97x), Number(td.tw97y));
+          lat = wgs.lat;
+          lon = wgs.lon;
+        }
         const fareDesc =
           (typeof st?.FareDescription === 'string'
             ? st.FareDescription
             : st?.FareDescription?.Zh_tw) ||
           a.FareDescription ||
+          td?.payex ||
           '';
         const fareInfo = this.parseFareInfo(fareDesc);
         return {
           id: a.CarParkID,
-          name: a.CarParkName?.Zh_tw || st?.CarParkName?.Zh_tw || a.CarParkID,
-          address: a.Address || st?.Address || '',
-          latitude: pos?.PositionLat || 0,
-          longitude: pos?.PositionLon || 0,
+          name: a.CarParkName?.Zh_tw || st?.CarParkName?.Zh_tw || td?.name || a.CarParkID,
+          address: a.Address || st?.Address || td?.address || '',
+          latitude: lat,
+          longitude: lon,
           distance: 0,
-          totalSpaces: a.TotalSpaces ?? st?.TotalSpaces ?? 0,
+          totalSpaces: a.TotalSpaces ?? st?.TotalSpaces ?? (td?.totalcar ? Number(td.totalcar) : 0),
           availableSpaces: a.AvailableSpaces ?? -1,
           fareInfo: fareDesc || '收費資訊未提供',
           updateTime: a.UpdateTime || '',
           parkingCategory: 'offstreet',
-          description: a.Description || st?.Description || '',
+          description: a.Description || st?.Description || td?.summary || '',
           fareDescription: fareDesc,
-          serviceTime: a.ServiceTime || st?.ServiceTime || '',
+          serviceTime: a.ServiceTime || st?.ServiceTime || td?.serviceTime || '',
           hourlyRate: fareInfo.hourlyRate,
           monthlyRate: fareInfo.monthlyRate,
         };
