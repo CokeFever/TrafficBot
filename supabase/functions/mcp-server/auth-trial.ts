@@ -249,6 +249,38 @@ export async function handleBindTdxKey(req: Request): Promise<Response> {
   }
 
   try {
+    // Rate limit /api/bind-tdx: max 5 attempts per 5 minutes per IP to protect TDX /token endpoint
+    const ipHash = await sha256Hex(getClientIp(req));
+    const supabase = getSharedSupabase();
+    if (supabase) {
+      const rlKey = `bindrl:${ipHash}`;
+      const now = Date.now();
+      try {
+        const { data: rlRow } = await supabase
+          .from('tdx_cache')
+          .select('payload, expires_at')
+          .eq('cache_key', rlKey)
+          .gt('expires_at', new Date(now).toISOString())
+          .maybeSingle();
+
+        const attempts = Number(rlRow?.payload?.attempts || 0);
+        if (attempts >= 5) {
+          return new Response(
+            JSON.stringify({ ok: false, error: '驗證嘗試過於頻繁，請 5 分鐘後再試' }),
+            { status: 429, headers: corsHeaders }
+          );
+        }
+        await supabase.from('tdx_cache').upsert({
+          cache_key: rlKey,
+          payload: { attempts: attempts + 1 },
+          expires_at: rlRow?.expires_at || new Date(now + 5 * 60_000).toISOString(),
+          updated_at: new Date(now).toISOString(),
+        });
+      } catch {
+        // Ignore rate-limit store error
+      }
+    }
+
     const body = await req.json();
     const clientId = String(body?.client_id || '').trim();
     const clientSecret = String(body?.client_secret || '').trim();

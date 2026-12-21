@@ -20,6 +20,40 @@ export function isMapsUrl(text: string): boolean {
   );
 }
 
+const ALLOWED_MAP_HOST_PATTERNS = [
+  /^([a-z0-9-]+\.)*google\.com$/i,
+  /^([a-z0-9-]+\.)*google\.com\.tw$/i,
+  /^maps\.app\.goo\.gl$/i,
+  /^goo\.gl$/i,
+  /^g\.co$/i,
+  /^maps\.apple\.com$/i,
+  /^maps\.apple$/i,
+  /^bit\.ly$/i,
+  /^tinyurl\.com$/i,
+  /^t\.co$/i,
+];
+
+function isSafeExternalMapUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    // Block IPv4/IPv6 literals, localhost, and internal hostnames
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+      host.includes(':')
+    ) {
+      return false;
+    }
+    return ALLOWED_MAP_HOST_PATTERNS.some((re) => re.test(host));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Extract Google Maps preview fetch URL from an HTML document.
  */
@@ -256,6 +290,10 @@ async function geocodeAddressFromMapUrl(url: string): Promise<GeocodeResult | nu
 export async function resolveMapsUrlWithRedirect(url: string): Promise<GeocodeResult | null> {
   try {
     let cleanUrl = url.trim().replace(/[),.!?;:，。！？]+$/, '');
+    if (!isSafeExternalMapUrl(cleanUrl)) {
+      console.warn('Blocked non-allowlisted or unsafe map URL:', cleanUrl.slice(0, 120));
+      return null;
+    }
     const direct = parseMapsUrlDirect(cleanUrl);
     if (direct) {
       return {
@@ -288,6 +326,10 @@ export async function resolveMapsUrlWithRedirect(url: string): Promise<GeocodeRe
       const location = response.headers.get('location');
       if (location) {
         const nextUrl = location.startsWith('http') ? location : new URL(location, currentUrl).toString();
+        if (!isSafeExternalMapUrl(nextUrl)) {
+          console.warn('Blocked unsafe redirect target:', nextUrl.slice(0, 120));
+          return null;
+        }
         const locationResult = parseMapsUrlDirect(nextUrl);
         if (locationResult) {
           return {

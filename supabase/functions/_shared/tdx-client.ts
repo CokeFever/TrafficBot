@@ -1686,6 +1686,17 @@ export class TdxApiClient {
     query: string,
     city = 'Taipei'
   ): Promise<ParkingInfo[]> {
+    const ALLOWED_CITIES = new Set([
+      'Taipei', 'NewTaipei', 'Taoyuan', 'Taichung', 'Tainan', 'Kaohsiung',
+      'Keelung', 'Hsinchu', 'HsinchuCounty', 'MiaoliCounty', 'ChanghuaCounty',
+      'NantouCounty', 'YunlinCounty', 'Chiayi', 'ChiayiCounty', 'PingtungCounty',
+      'YilanCounty', 'HualienCounty', 'TaitungCounty', 'KinmenCounty',
+      'PenghuCounty', 'LienchiangCounty',
+    ]);
+    if (!ALLOWED_CITIES.has(city)) {
+      throw new Error(`Unsupported city code: ${city}`);
+    }
+
     const token = await this.getAccessToken();
     const trimmed = query.trim().toLowerCase();
 
