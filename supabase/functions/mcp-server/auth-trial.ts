@@ -39,6 +39,57 @@ function randomHex(bytes = 24): string {
   return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function toBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str: string): Uint8Array {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+let cachedAesKey: CryptoKey | null = null;
+async function getAesKey(): Promise<CryptoKey | null> {
+  if (cachedAesKey) return cachedAesKey;
+  const secret = Deno.env.get('MCP_ENCRYPTION_KEY') || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  if (!secret) return null;
+  const raw = new TextEncoder().encode(`ixo-traffic-mcp-v1:${secret}`);
+  const digest = await crypto.subtle.digest('SHA-256', raw);
+  cachedAesKey = await crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+  return cachedAesKey;
+}
+
+async function encryptTdxKey(plaintext: string): Promise<string> {
+  const key = await getAesKey();
+  if (!key) return plaintext;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(plaintext);
+  const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
+  return `enc:v1:${toBase64Url(iv)}:${toBase64Url(new Uint8Array(cipherBuf))}`;
+}
+
+async function decryptTdxKey(stored: string): Promise<{ value: string; wasPlaintext: boolean }> {
+  if (!stored.startsWith('enc:v1:')) {
+    return { value: stored, wasPlaintext: true };
+  }
+  const parts = stored.split(':');
+  if (parts.length !== 4) throw new Error('Invalid encrypted TDX key format');
+  const key = await getAesKey();
+  if (!key) throw new Error('Encryption key unavailable');
+  const iv = fromBase64Url(parts[2]);
+  const cipher = fromBase64Url(parts[3]);
+  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+  return { value: new TextDecoder().decode(plainBuf), wasPlaintext: false };
+}
+
 /**
  * Resolve auth context from incoming HTTP request.
  * Never throws or blocks anonymous users — falls back to trial mode.
@@ -63,19 +114,25 @@ export async function resolveMcpAuth(req?: Request): Promise<McpAuthContext> {
           .maybeSingle();
 
         if (data?.tdx_api_key) {
-          // Best-effort usage tracking
+          const decrypted = await decryptTdxKey(data.tdx_api_key);
+          const updatePayload: Record<string, unknown> = {
+            last_used_at: new Date().toISOString(),
+            total_requests: (data.total_requests || 0) + 1,
+          };
+          // Transparently migrate legacy plaintext rows to AES-256-GCM
+          if (decrypted.wasPlaintext) {
+            updatePayload.tdx_api_key = await encryptTdxKey(decrypted.value);
+          }
+
           supabase
             .from('mcp_api_tokens')
-            .update({
-              last_used_at: new Date().toISOString(),
-              total_requests: (data.total_requests || 0) + 1,
-            })
+            .update(updatePayload)
             .eq('token', bearer)
             .then(() => {});
 
           return {
             mode: 'personal',
-            tdxApiKey: data.tdx_api_key,
+            tdxApiKey: decrypted.value,
             tokenLabel: data.label || undefined,
           };
         }
@@ -127,7 +184,40 @@ export async function checkAndConsumeTrialQuota(ipHash: string): Promise<{
   const currentMinute = new Date(Math.floor(now.getTime() / 60_000) * 60_000).toISOString();
 
   try {
-    // 1. Check global anonymous daily cap
+    // Use atomic Postgres RPC (eliminates concurrent read-then-upsert race conditions)
+    const { data: rpcRows, error: rpcErr } = await supabase.rpc('check_and_bump_trial_minute', {
+      p_ip_hash: ipHash,
+      p_usage_date: taipeiDate,
+      p_minute_window: currentMinute,
+      p_burst_limit: TRIAL_BURST_PER_MIN,
+      p_daily_limit: TRIAL_DAILY_PER_IP,
+      p_global_cap: TRIAL_GLOBAL_DAILY_CAP,
+    });
+
+    if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
+      const r = rpcRows[0];
+      if (!r.allowed) {
+        const msgMap: Record<string, string> = {
+          global_limit:
+            `全站免費試用總額度今日已達上限（${TRIAL_GLOBAL_DAILY_CAP} 次）。` +
+            `請前往 ${TRAFFIC_PORTAL_URL} 綁定您自己的免費 TDX API Key 即可無限使用！`,
+          burst_limit:
+            `免費試用請求過於頻繁（每分鐘上限 ${TRIAL_BURST_PER_MIN} 次）。` +
+            `請稍候 1 分鐘再試，或前往 ${TRAFFIC_PORTAL_URL} 綁定自己的 TDX Key 解除限制。`,
+          daily_limit:
+            `此 IP 今日免費試用額度已達上限（每日 ${TRIAL_DAILY_PER_IP} 次）。` +
+            `請前往 ${TRAFFIC_PORTAL_URL} 貼上您的免費 TDX API Key，即可取得專屬 Token 無限查詢！`,
+        };
+        return {
+          allowed: false,
+          reason: r.reason,
+          message: msgMap[r.reason] || msgMap.daily_limit,
+        };
+      }
+      return { allowed: true, remainingDaily: r.remaining_daily };
+    }
+
+    // Fallback if migration 014 is not yet applied
     const { data: globalRows } = await supabase
       .from('mcp_trial_usage')
       .select('daily_count')
@@ -211,6 +301,15 @@ export async function recordTrialUpstreamHit(ipHash: string): Promise<number | u
   const now = new Date();
   const taipeiDate = new Date(now.getTime() + 8 * 3600 * 1000).toISOString().split('T')[0];
   try {
+    const { data: rpcRemaining, error: rpcErr } = await supabase.rpc('bump_trial_daily_count', {
+      p_ip_hash: ipHash,
+      p_usage_date: taipeiDate,
+      p_daily_limit: TRIAL_DAILY_PER_IP,
+    });
+    if (!rpcErr && typeof rpcRemaining === 'number') {
+      return rpcRemaining;
+    }
+
     const { data: row } = await supabase
       .from('mcp_trial_usage')
       .select('daily_count, minute_window, minute_count')
@@ -317,10 +416,11 @@ export async function handleBindTdxKey(req: Request): Promise<Response> {
     }
 
     const token = `ixo_traffic_${randomHex(24)}`;
+    const encryptedTdxKey = await encryptTdxKey(tdxApiKey);
     const { error } = await supabase.from('mcp_api_tokens').insert({
       token,
       tdx_client_id: clientId,
-      tdx_api_key: tdxApiKey,
+      tdx_api_key: encryptedTdxKey,
       label,
     });
 
