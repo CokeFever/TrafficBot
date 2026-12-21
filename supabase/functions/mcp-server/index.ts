@@ -8,6 +8,7 @@
 // See mcp/SPEC.md for full design.
 
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Hono } from 'hono';
 import { McpServer, StreamableHttpTransport } from 'mcp-lite';
 import { SupabaseSessionAdapter } from './session-store.ts';
@@ -23,7 +24,9 @@ import {
   handleRegister,
   getServerBaseUrl,
 } from './oauth.ts';
-import { resolveMcpAuth, handleBindTdxKey } from './auth-trial.ts';
+import { resolveMcpAuth, handleBindTdxKey, type McpAuthContext } from './auth-trial.ts';
+
+const mcpAuthStorage = new AsyncLocalStorage<McpAuthContext>();
 
 // ---------------------------------------------------------------------------
 // MCP server setup
@@ -44,14 +47,12 @@ const mcp = new McpServer({
   },
 });
 
-// Auth middleware: resolve personal Bearer token or anonymous trial context
+// Auth middleware: attach request-scoped auth context into mcp-lite ctx.state
 // deno-lint-ignore no-explicit-any
 mcp.use(async (ctx: any, next: any) => {
-  if (ctx.request) {
-    const auth = await resolveMcpAuth(ctx.request);
-    ctx.state.mcpAuth = auth;
-    ctx.state.tdxApiKey = auth.tdxApiKey;
-  }
+  const auth = mcpAuthStorage.getStore() || (await resolveMcpAuth(ctx?.request));
+  ctx.state.mcpAuth = auth;
+  ctx.state.tdxApiKey = auth.tdxApiKey;
   await next();
 });
 
@@ -135,23 +136,21 @@ mcpApp.all('/mcp', async (c) => {
     return new Response(null, { status: 405, headers: { Allow: 'POST, DELETE' } });
   }
 
+  let mcpAuth: McpAuthContext = await resolveMcpAuth(c.req.raw);
   if (c.req.method === 'POST') {
     const authHeader = c.req.header('Authorization') || '';
-    if (authHeader.startsWith('Bearer ')) {
-      const auth = await resolveMcpAuth(c.req.raw);
-      if (auth.mode !== 'personal') {
-        return new Response(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: null,
-            error: {
-              code: -32001,
-              message: 'Invalid or revoked Bearer token. Visit https://mcp.ixo.app/traffic to bind your TDX key or omit Authorization for free trial.',
-            },
-          }),
-          { status: 401, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
+    if (authHeader.startsWith('Bearer ') && mcpAuth.mode !== 'personal') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32001,
+            message: 'Invalid or revoked Bearer token. Visit https://mcp.ixo.app/traffic to bind your TDX key or omit Authorization for free trial.',
+          },
+        }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
     }
   }
 
@@ -197,7 +196,7 @@ mcpApp.all('/mcp', async (c) => {
     }
   }
 
-  const response = await mcpHttpHandler(reqForHandler);
+  const response = await mcpAuthStorage.run(mcpAuth, () => mcpHttpHandler(reqForHandler));
 
   // Compatibility shim for Gemini's MCP client.
   //

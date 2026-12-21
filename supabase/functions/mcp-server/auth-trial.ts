@@ -19,10 +19,12 @@ export interface McpAuthContext {
   tokenLabel?: string;
 }
 
-function getClientIp(req: Request): string {
-  const cfIp = req.headers.get('cf-connecting-ip');
+function getClientIp(req?: Request): string {
+  const headers = req?.headers;
+  if (!headers || typeof headers.get !== 'function') return 'unknown-ip';
+  const cfIp = headers.get('cf-connecting-ip');
   if (cfIp) return cfIp.trim();
-  const xff = req.headers.get('x-forwarded-for');
+  const xff = headers.get('x-forwarded-for');
   if (xff) return xff.split(',')[0].trim();
   return 'unknown-ip';
 }
@@ -41,8 +43,9 @@ function randomHex(bytes = 24): string {
  * Resolve auth context from incoming HTTP request.
  * Never throws or blocks anonymous users — falls back to trial mode.
  */
-export async function resolveMcpAuth(req: Request): Promise<McpAuthContext> {
-  const authHeader = req.headers.get('Authorization') || req.headers.get('authorization') || '';
+export async function resolveMcpAuth(req?: Request): Promise<McpAuthContext> {
+  const authHeader =
+    req?.headers?.get?.('Authorization') || req?.headers?.get?.('authorization') || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (bearer) {
