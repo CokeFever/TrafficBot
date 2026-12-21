@@ -46,7 +46,9 @@ function randomHex(bytes = 24): string {
 export async function resolveMcpAuth(req?: Request): Promise<McpAuthContext> {
   const authHeader =
     req?.headers?.get?.('Authorization') || req?.headers?.get?.('authorization') || '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearer = /^Bearer\s+/i.test(authHeader)
+    ? authHeader.replace(/^(?:Bearer\s+)+/i, '').trim()
+    : '';
 
   if (bearer) {
     const supabase = getSharedSupabase();

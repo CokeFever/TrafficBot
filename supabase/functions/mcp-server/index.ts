@@ -37,8 +37,8 @@ const mcpAuthStorage = new AsyncLocalStorage<McpAuthContext>();
 const SUPPORTED_PROTOCOL_VERSION = '2025-06-18';
 
 const mcp = new McpServer({
-  name: 'trafficbot',
-  version: '1.0.0',
+  name: 'ixo.app-traffic',
+  version: '2.0.0',
   logger: {
     error: console.error,
     warn: console.warn,
