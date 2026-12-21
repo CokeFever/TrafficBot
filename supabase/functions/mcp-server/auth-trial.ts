@@ -309,7 +309,6 @@ export async function handleBindTdxKey(req: Request): Promise<Response> {
       );
     }
 
-    const supabase = getSharedSupabase();
     if (!supabase) {
       return new Response(
         JSON.stringify({ ok: false, error: 'Server database unavailable' }),
