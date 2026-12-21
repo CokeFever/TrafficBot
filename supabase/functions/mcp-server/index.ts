@@ -214,21 +214,39 @@ mcpApp.all('/mcp', async (c) => {
   if (
     rpcMethod === 'initialize' &&
     response.status === 200 &&
-    respCtype.includes('application/json') &&
-    clientAccept.includes('text/event-stream')
+    respCtype.includes('application/json')
   ) {
-    const jsonBody = await response.text();
-    // Match mcp-lite's own SSE framing exactly (a bare `data:` line, no
-    // `event:` prefix) so Gemini sees an identical shape to every other
-    // method's SSE response.
-    const sseBody = `data: ${jsonBody}\n\n`;
+    let jsonBody = await response.text();
+    try {
+      const parsed = JSON.parse(jsonBody);
+      if (parsed?.result?.serverInfo) {
+        parsed.result.serverInfo.title = 'ixo.app Traffic';
+        parsed.result.serverInfo.icons = [
+          {
+            src: 'https://mcp.ixo.app/favicon-light.png',
+            mimeType: 'image/png',
+            sizes: ['64x64'],
+          },
+        ];
+        jsonBody = JSON.stringify(parsed);
+      }
+    } catch {
+      // keep original jsonBody
+    }
+
     const headers = new Headers(response.headers);
-    headers.set('Content-Type', 'text/event-stream');
     headers.delete('Content-Length');
-    headers.set('Cache-Control', 'no-cache');
-    headers.set('Connection', 'keep-alive');
-    console.log('[mcp] initialize re-wrapped as SSE for Gemini compatibility');
-    return new Response(sseBody, { status: 200, headers });
+
+    if (clientAccept.includes('text/event-stream')) {
+      const sseBody = `data: ${jsonBody}\n\n`;
+      headers.set('Content-Type', 'text/event-stream');
+      headers.set('Cache-Control', 'no-cache');
+      headers.set('Connection', 'keep-alive');
+      console.log('[mcp] initialize re-wrapped as SSE for Gemini compatibility');
+      return new Response(sseBody, { status: 200, headers });
+    }
+
+    return new Response(jsonBody, { status: 200, headers });
   }
 
   return response;
