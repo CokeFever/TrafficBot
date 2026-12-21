@@ -1,6 +1,7 @@
 // Shared Supabase-backed cache for TDX access tokens and API responses.
 // Prevents hitting TDX's 20 req/min /token rate limit and protects free-tier daily quotas.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createClient, SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.39.0';
 
 declare const Deno: {
@@ -8,6 +9,13 @@ declare const Deno: {
     get(key: string): string | undefined;
   };
 };
+
+const tdxMissStorage = new AsyncLocalStorage<{ misses: number }>();
+
+export function runWithTdxTracker<T>(fn: (tracker: { misses: number }) => Promise<T>): Promise<T> {
+  const tracker = { misses: 0 };
+  return tdxMissStorage.run(tracker, () => fn(tracker));
+}
 
 // In-memory isolate cache for fast hot hits
 const memTokenCache = new Map<string, { token: string; expiresAt: number }>();
@@ -118,7 +126,8 @@ export async function getCachedTdxToken(apiKey: string): Promise<string> {
 export async function withTdxCache<T>(
   cacheKey: string,
   ttlSeconds: number,
-  fetcher: () => Promise<T>
+  fetcher: () => Promise<T>,
+  countUpstreamHit = true
 ): Promise<{ data: T; fromCache: boolean }> {
   const supabase = getSharedSupabase();
   const now = Date.now();
@@ -138,6 +147,11 @@ export async function withTdxCache<T>(
     } catch {
       // Ignore cache read failures
     }
+  }
+
+  if (countUpstreamHit) {
+    const tracker = tdxMissStorage.getStore();
+    if (tracker) tracker.misses += 1;
   }
 
   const freshData = await fetcher();

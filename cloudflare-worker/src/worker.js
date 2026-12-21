@@ -195,7 +195,7 @@ function renderTrafficPortalHtml() {
 
   <div class="card">
     <h2>1. 免註冊直接試用（Zero-Auth Trial）</h2>
-    <p style="margin:0 0 12px; font-size:14px; color:var(--muted);">在您的 AI Agent 中加入下方 Streamable HTTP MCP 端點即可立即開始查詢（免登入，單一 IP 每日提供 <strong>8 次</strong>免費試用額度）：</p>
+    <p style="margin:0 0 12px; font-size:14px; color:var(--muted);">在您的 AI Agent 中加入下方 Streamable HTTP MCP 端點即可立即開始查詢（免登入，單一來源 IP 每日提供 <strong>30 次</strong>免費試用額度，快取命中不扣次數）：</p>
     <div class="endpoint-box">
       <code id="mcpUrl">https://mcp.ixo.app/traffic/mcp</code>
       <button class="btn" onclick="copyText('https://mcp.ixo.app/traffic/mcp', this)">複製 URL</button>

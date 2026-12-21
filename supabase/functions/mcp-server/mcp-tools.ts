@@ -4,9 +4,11 @@
 
 import { TdxApiClient } from '../_shared/tdx-client.ts';
 import type { ParkingInfo, TrafficInfo } from '../_shared/tdx-client.ts';
+import { runWithTdxTracker } from '../_shared/tdx-cache.ts';
 import { resolveLocation } from './geocode.ts';
 import {
   checkAndConsumeTrialQuota,
+  recordTrialUpstreamHit,
   TRAFFIC_PORTAL_URL,
   type McpAuthContext,
 } from './auth-trial.ts';
@@ -130,6 +132,10 @@ function textResult(payload: unknown) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
 }
 
+function errorResult(payload: unknown) {
+  return { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: true };
+}
+
 async function authorizeToolCall(
   ctx?: any
 ): Promise<{ ok: true; auth: McpAuthContext; trialRemaining?: number } | { ok: false; response: any }> {
@@ -137,7 +143,7 @@ async function authorizeToolCall(
   if (!auth) {
     const fallbackKey = Deno.env.get('TDX_MCP_API_KEY') || Deno.env.get('TDX_TRIAL_API_KEY') || '';
     if (!fallbackKey) {
-      return { ok: false, response: textResult({ error: 'No TDX API key configured on server' }) };
+      return { ok: false, response: errorResult({ error: 'No TDX API key configured on server' }) };
     }
     return { ok: true, auth: { mode: 'trial', tdxApiKey: fallbackKey } };
   }
@@ -145,7 +151,7 @@ async function authorizeToolCall(
   if (!auth.tdxApiKey) {
     return {
       ok: false,
-      response: textResult({
+      response: errorResult({
         error: 'no_tdx_key',
         message: `請前往 ${TRAFFIC_PORTAL_URL} 綁定您的免費 TDX API Key`,
       }),
@@ -157,7 +163,7 @@ async function authorizeToolCall(
     if (!quota.allowed) {
       return {
         ok: false,
-        response: textResult({
+        response: errorResult({
           error: quota.reason || 'trial_quota_exceeded',
           message: quota.message,
           setup_url: TRAFFIC_PORTAL_URL,
@@ -168,6 +174,42 @@ async function authorizeToolCall(
   }
 
   return { ok: true, auth };
+}
+
+async function executeWithTrialTracking(
+  ctx: any,
+  fn: (client: TdxApiClient) => Promise<{ ok: true; payload: Record<string, unknown> } | { ok: false; errorPayload: Record<string, unknown> }>
+) {
+  const gate = await authorizeToolCall(ctx);
+  if (!gate.ok) return gate.response;
+
+  return await runWithTdxTracker(async (tracker) => {
+    const client = new TdxApiClient(gate.auth.tdxApiKey);
+    const res = await fn(client);
+    if (!res.ok) {
+      return errorResult(res.errorPayload);
+    }
+
+    let remainingDaily = gate.trialRemaining;
+    const cacheHit = tracker.misses === 0;
+    if (gate.auth.mode === 'trial' && gate.auth.ipHash && !cacheHit) {
+      const updated = await recordTrialUpstreamHit(gate.auth.ipHash);
+      if (updated !== undefined) remainingDaily = updated;
+    }
+
+    return textResult({
+      ...res.payload,
+      trial_info:
+        gate.auth.mode === 'trial'
+          ? {
+              mode: 'anonymous_trial',
+              cache_hit: cacheHit,
+              remaining_daily_queries: remainingDaily,
+              upgrade_url: TRAFFIC_PORTAL_URL,
+            }
+          : undefined,
+    });
+  });
 }
 
 // deno-lint-ignore no-explicit-any
@@ -223,91 +265,91 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      const gate = await authorizeToolCall(ctx);
-      if (!gate.ok) return gate.response;
+      return await executeWithTrialTracking(ctx, async (client) => {
+        const location = String(args?.location ?? '');
+        const radius = normalizeRadius(args?.radius, 1000);
+        const vehicleType = (args?.vehicle_type as string) || 'all';
+        const category = (args?.category as string) || 'all';
+        const onlyAvailable = Boolean(args?.only_available);
+        const requireEv = Boolean(args?.require_ev_charging);
+        const sortBy = (args?.sort_by as string) || 'distance';
 
-      const location = String(args?.location ?? '');
-      const radius = normalizeRadius(args?.radius, 1000);
-      const vehicleType = (args?.vehicle_type as string) || 'all';
-      const category = (args?.category as string) || 'all';
-      const onlyAvailable = Boolean(args?.only_available);
-      const requireEv = Boolean(args?.require_ev_charging);
-      const sortBy = (args?.sort_by as string) || 'distance';
-
-      const resolved = await resolveLocation(location);
-      if (!resolved) {
-        return textResult({
-          error: 'Could not resolve location',
-          location,
-          hint: 'Provide a Taiwan place name, address, "lat,lon" coordinates, or a Google/Apple Maps link.',
-        });
-      }
-
-      try {
-        const client = new TdxApiClient(gate.auth.tdxApiKey);
-        const vt = vehicleType === 'all' ? undefined : (vehicleType as 'car' | 'motorcycle');
-        const rawResults = await client.queryNearbyParking(
-          resolved.latitude,
-          resolved.longitude,
-          radius,
-          vt
-        );
-
-        let enriched = rawResults.map(parkingToRichJson);
-
-        if (category !== 'all') {
-          enriched = enriched.filter((p) => p.category === category);
-        }
-        if (onlyAvailable) {
-          enriched = enriched.filter((p) => p.available_spaces === undefined || p.available_spaces > 0);
-        }
-        if (requireEv) {
-          const evLots = enriched.filter((p) => (p.special_spaces?.ev_charging || 0) > 0);
-          if (evLots.length > 0) enriched = evLots;
+        const resolved = await resolveLocation(location);
+        if (!resolved) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Could not resolve location',
+              location,
+              hint: 'Provide a Taiwan place name, address, "lat,lon" coordinates, or a Google/Apple Maps link.',
+            },
+          };
         }
 
-        if (sortBy === 'available_spaces') {
-          enriched.sort((a, b) => (b.available_spaces ?? -1) - (a.available_spaces ?? -1));
-        } else if (sortBy === 'price') {
-          enriched.sort((a, b) => (a.hourly_rate_ntd ?? 9999) - (b.hourly_rate_ntd ?? 9999));
-        } else if (sortBy === 'recommended') {
-          enriched.sort((a, b) => {
-            const score = (x: typeof a) => {
-              const availBonus = x.available_spaces && x.available_spaces > 0 ? Math.min(x.available_spaces, 30) : -20;
-              const distPenalty = (x.distance_m ?? 500) / 50;
-              const pricePenalty = (x.hourly_rate_ntd ?? 50) / 10;
-              return availBonus - distPenalty - pricePenalty;
-            };
-            return score(b) - score(a);
-          });
-        }
+        try {
+          const vt = vehicleType === 'all' ? undefined : (vehicleType as 'car' | 'motorcycle');
+          const rawResults = await client.queryNearbyParking(
+            resolved.latitude,
+            resolved.longitude,
+            radius,
+            vt
+          );
 
-        return textResult({
-          query_location: {
-            latitude: resolved.latitude,
-            longitude: resolved.longitude,
-            resolved_name: resolved.resolvedName,
-            input_source: resolved.source,
-          },
-          radius_m: radius,
-          vehicle_type: vehicleType,
-          total_found: enriched.length,
-          parking_lots: enriched.slice(0, 35),
-          trial_info:
-            gate.auth.mode === 'trial'
-              ? {
-                  mode: 'anonymous_trial',
-                  remaining_daily_queries: gate.trialRemaining,
-                  upgrade_url: TRAFFIC_PORTAL_URL,
-                }
-              : undefined,
-        });
-      } catch (error) {
-        return textResult({
-          error: 'Parking query failed',
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
+          let enriched = rawResults.map(parkingToRichJson);
+          if (category !== 'all') {
+            enriched = enriched.filter((p) => p.category === category);
+          }
+          if (onlyAvailable) {
+            enriched = enriched.filter((p) => p.available_spaces === undefined || p.available_spaces > 0);
+          }
+          if (requireEv) {
+            const evLots = enriched.filter((p) => (p.special_spaces?.ev_charging || 0) > 0);
+            if (evLots.length > 0) enriched = evLots;
+          }
+
+          if (sortBy === 'available_spaces') {
+            enriched.sort((a, b) => (b.available_spaces ?? -1) - (a.available_spaces ?? -1));
+          } else if (sortBy === 'price') {
+            enriched.sort((a, b) => (a.hourly_rate_ntd ?? 9999) - (b.hourly_rate_ntd ?? 9999));
+          } else if (sortBy === 'recommended') {
+            enriched.sort((a, b) => {
+              const score = (x: typeof a) => {
+                const availBonus = x.available_spaces && x.available_spaces > 0 ? Math.min(x.available_spaces, 30) : -20;
+                const distPenalty = (x.distance_m ?? 500) / 50;
+                const pricePenalty = (x.hourly_rate_ntd ?? 50) / 10;
+                return availBonus - distPenalty - pricePenalty;
+              };
+              return score(b) - score(a);
+            });
+          }
+
+          const sliced = enriched.slice(0, 35);
+          return {
+            ok: true,
+            payload: {
+              query_location: {
+                latitude: resolved.latitude,
+                longitude: resolved.longitude,
+                resolved_name: resolved.resolvedName,
+                input_source: resolved.source,
+              },
+              radius_m: radius,
+              vehicle_type: vehicleType,
+              total_matching: enriched.length,
+              returned_count: sliced.length,
+              parking_lots: sliced,
+            },
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Parking query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
     },
   });
 
@@ -336,32 +378,34 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      const gate = await authorizeToolCall(ctx);
-      if (!gate.ok) return gate.response;
+      return await executeWithTrialTracking(ctx, async (client) => {
+        const lotQuery = String(args?.lot_name_or_id ?? '').trim();
+        const city = String(args?.city ?? 'Taipei').trim() || 'Taipei';
+        if (!lotQuery) {
+          return { ok: false, errorPayload: { error: 'lot_name_or_id is required' } };
+        }
 
-      const lotQuery = String(args?.lot_name_or_id ?? '').trim();
-      const city = String(args?.city ?? 'Taipei').trim() || 'Taipei';
-      if (!lotQuery) return textResult({ error: 'lot_name_or_id is required' });
-
-      try {
-        const client = new TdxApiClient(gate.auth.tdxApiKey);
-        const matches = await client.checkParkingLot(lotQuery, city);
-        return textResult({
-          query: lotQuery,
-          city,
-          total_found: matches.length,
-          parking_lots: matches.map(parkingToRichJson),
-          trial_info:
-            gate.auth.mode === 'trial'
-              ? { mode: 'anonymous_trial', remaining_daily_queries: gate.trialRemaining, upgrade_url: TRAFFIC_PORTAL_URL }
-              : undefined,
-        });
-      } catch (error) {
-        return textResult({
-          error: 'check_parking_lot failed',
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
+        try {
+          const matches = await client.checkParkingLot(lotQuery, city);
+          return {
+            ok: true,
+            payload: {
+              query: lotQuery,
+              city,
+              total_found: matches.length,
+              parking_lots: matches.map(parkingToRichJson),
+            },
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'check_parking_lot failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
     },
   });
 
@@ -390,40 +434,42 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      const gate = await authorizeToolCall(ctx);
-      if (!gate.ok) return gate.response;
+      return await executeWithTrialTracking(ctx, async (client) => {
+        const location = String(args?.location ?? '');
+        const radius = Math.min(2000, normalizeRadius(args?.radius, 800));
 
-      const location = String(args?.location ?? '');
-      const radius = Math.min(2000, normalizeRadius(args?.radius, 800));
+        const resolved = await resolveLocation(location);
+        if (!resolved) {
+          return { ok: false, errorPayload: { error: 'Could not resolve location', location } };
+        }
 
-      const resolved = await resolveLocation(location);
-      if (!resolved) {
-        return textResult({ error: 'Could not resolve location', location });
-      }
-
-      try {
-        const client = new TdxApiClient(gate.auth.tdxApiKey);
-        const stations = await client.findBikeshare(resolved.latitude, resolved.longitude, radius);
-        return textResult({
-          query_location: {
-            latitude: resolved.latitude,
-            longitude: resolved.longitude,
-            resolved_name: resolved.resolvedName,
-          },
-          radius_m: radius,
-          total_found: stations.length,
-          stations: stations.slice(0, 20),
-          trial_info:
-            gate.auth.mode === 'trial'
-              ? { mode: 'anonymous_trial', remaining_daily_queries: gate.trialRemaining, upgrade_url: TRAFFIC_PORTAL_URL }
-              : undefined,
-        });
-      } catch (error) {
-        return textResult({
-          error: 'Bikeshare query failed',
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
+        try {
+          const stations = await client.findBikeshare(resolved.latitude, resolved.longitude, radius);
+          const sliced = stations.slice(0, 20);
+          return {
+            ok: true,
+            payload: {
+              query_location: {
+                latitude: resolved.latitude,
+                longitude: resolved.longitude,
+                resolved_name: resolved.resolvedName,
+              },
+              radius_m: radius,
+              total_matching: stations.length,
+              returned_count: sliced.length,
+              stations: sliced,
+            },
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Bikeshare query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
     },
   });
 
@@ -452,41 +498,46 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      const gate = await authorizeToolCall(ctx);
-      if (!gate.ok) return gate.response;
+      return await executeWithTrialTracking(ctx, async (client) => {
+        const location = String(args?.location ?? '');
+        const radius = normalizeRadius(args?.radius, 1000);
 
-      const location = String(args?.location ?? '');
-      const radius = normalizeRadius(args?.radius, 1000);
+        const resolved = await resolveLocation(location);
+        if (!resolved) {
+          return { ok: false, errorPayload: { error: 'Could not resolve location', location } };
+        }
 
-      const resolved = await resolveLocation(location);
-      if (!resolved) {
-        return textResult({ error: 'Could not resolve location', location });
-      }
-
-      try {
-        const client = new TdxApiClient(gate.auth.tdxApiKey);
-        const results = await client.queryNearbyTraffic(resolved.latitude, resolved.longitude, radius);
-
-        return textResult({
-          query_location: {
-            latitude: resolved.latitude,
-            longitude: resolved.longitude,
-            resolved_name: resolved.resolvedName,
-          },
-          radius_m: radius,
-          total_found: results.length,
-          traffic: results.slice(0, 20).map(trafficToJson),
-          trial_info:
-            gate.auth.mode === 'trial'
-              ? { mode: 'anonymous_trial', remaining_daily_queries: gate.trialRemaining, upgrade_url: TRAFFIC_PORTAL_URL }
-              : undefined,
-        });
-      } catch (error) {
-        return textResult({
-          error: 'Traffic query failed',
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
+        try {
+          const results = await client.queryNearbyTraffic(resolved.latitude, resolved.longitude, radius);
+          const sliced = results.slice(0, 20).map(trafficToJson);
+          return {
+            ok: true,
+            payload: {
+              query_location: {
+                latitude: resolved.latitude,
+                longitude: resolved.longitude,
+                resolved_name: resolved.resolvedName,
+              },
+              radius_m: radius,
+              total_matching: results.length,
+              returned_count: sliced.length,
+              traffic: sliced,
+              coverage_note:
+                results.length === 0
+                  ? `No active VD or CMS sensors reported live data within ${radius}m. Do not assume traffic is smooth solely from empty sensor results.`
+                  : undefined,
+            },
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Traffic query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
     },
   });
 
@@ -509,27 +560,27 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      const gate = await authorizeToolCall(ctx);
-      if (!gate.ok) return gate.response;
-
-      const filter = args?.freeway_name ? String(args.freeway_name) : undefined;
-      try {
-        const client = new TdxApiClient(gate.auth.tdxApiKey);
-        const freewayData = await client.queryFreewayTraffic(filter);
-        return textResult({
-          filter: filter || 'all_congested',
-          ...freewayData,
-          trial_info:
-            gate.auth.mode === 'trial'
-              ? { mode: 'anonymous_trial', remaining_daily_queries: gate.trialRemaining, upgrade_url: TRAFFIC_PORTAL_URL }
-              : undefined,
-        });
-      } catch (error) {
-        return textResult({
-          error: 'Freeway query failed',
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
+      return await executeWithTrialTracking(ctx, async (client) => {
+        const filter = args?.freeway_name ? String(args.freeway_name) : undefined;
+        try {
+          const freewayData = await client.queryFreewayTraffic(filter);
+          return {
+            ok: true,
+            payload: {
+              filter: filter || 'all_congested',
+              ...freewayData,
+            },
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Freeway query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
     },
   });
 

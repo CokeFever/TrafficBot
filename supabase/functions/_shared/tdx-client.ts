@@ -1343,23 +1343,23 @@ export class TdxApiClient {
     radius: number
   ): Promise<TrafficInfo[]> {
     try {
-      const token = await this.getAccessToken();
       const city = this.getCityFromCoordinates(latitude, longitude);
 
       if (!city) {
         throw new Error('Location is outside supported cities');
       }
 
-      // Query CMS (Changeable Message Signs) for traffic messages
-      const cmsData = await this.queryCMSData(latitude, longitude, radius, city, token);
-      
-      // Query VD (Vehicle Detectors) for traffic flow
-      const vdData = await this.queryVDData(latitude, longitude, radius, city, token);
-      
-      // Combine and sort by distance
-      const allData = [...cmsData, ...vdData].sort((a, b) => a.distance - b.distance);
+      const cacheKey = `traffic:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${radius}`;
+      const { data } = await withTdxCache(cacheKey, 60, async () => {
+        const token = await this.getAccessToken();
+        const [cmsData, vdData] = await Promise.all([
+          this.queryCMSData(latitude, longitude, radius, city, token),
+          this.queryVDData(latitude, longitude, radius, city, token),
+        ]);
+        return [...cmsData, ...vdData].sort((a, b) => a.distance - b.distance);
+      });
 
-      return allData;
+      return data;
     } catch (error) {
       console.error('Error querying traffic:', error);
       throw error;
@@ -1374,66 +1374,54 @@ export class TdxApiClient {
     token: string
   ): Promise<TrafficInfo[]> {
     try {
-      // Step 1: Get nearby CMS devices
-      const nearbyUrl = `https://tdx.transportdata.tw/api/advanced/v2/Road/Traffic/CMS/NearBy?$spatialFilter=nearby(${latitude},${longitude},${radius})&$format=JSON`;
-      
-      const nearbyResponse = await fetch(nearbyUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      
-      if (!nearbyResponse.ok) {
-        console.error(`CMS NearBy API failed: ${nearbyResponse.status}`);
-        return [];
+      // Use Basic Tier City endpoints (works on Free Basic Member, cached 24h / 60s)
+      const [devicesRes, liveRes] = await Promise.all([
+        withTdxCache(`cms:devices:${city}`, 86400, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/CMS/City/${city}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) {
+            console.warn(`CMS City/${city} failed: ${res.status}`);
+            return [] as any[];
+          }
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.CMSs || [];
+        }),
+        withTdxCache(`cms:live:${city}`, 60, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/CMS/City/${city}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) {
+            console.warn(`CMS Live City/${city} failed: ${res.status}`);
+            return [] as any[];
+          }
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.CMSLives || [];
+        }),
+      ]);
+
+      const liveMap = new Map<string, any>();
+      for (const live of devicesRes.data.length > 0 ? liveRes.data : []) {
+        if (live.CMSID) liveMap.set(live.CMSID, live);
       }
-      
-      const cmsDevices = await nearbyResponse.json();
-      if (!Array.isArray(cmsDevices) || cmsDevices.length === 0) return [];
-      
-      // Step 2: Get live messages for the city
-      const liveUrl = `https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/CMS/City/${city}?$format=JSON`;
-      
-      const liveResponse = await fetch(liveUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      
-      if (!liveResponse.ok) {
-        console.error(`CMS Live API failed: ${liveResponse.status}`);
-        return [];
-      }
-      
-      const liveData = await liveResponse.json();
-      const cmsLives = liveData.CMSLives || [];
-      
-      // Create a map of live data
-      const liveMap = new Map();
-      cmsLives.forEach((live: any) => {
-        liveMap.set(live.CMSID, live);
-      });
-      
-      // Combine nearby devices with live data
+
       const trafficData: TrafficInfo[] = [];
-      
-      for (const device of cmsDevices) {
+      for (const device of devicesRes.data) {
+        const lat = device.PositionLat ?? device.Position?.PositionLat;
+        const lon = device.PositionLon ?? device.Position?.PositionLon;
+        if (typeof lat !== 'number' || typeof lon !== 'number') continue;
+
+        const distance = this.calculateDistance(latitude, longitude, lat, lon);
+        if (distance > radius) continue;
+
         const live = liveMap.get(device.CMSID);
-        
-        // Skip if no live data or no messages
         if (!live || live.MessageStatus === 0 || !live.Messages || live.Messages.length === 0) {
           continue;
         }
-        
-        const distance = this.calculateDistance(
-          latitude,
-          longitude,
-          device.PositionLat,
-          device.PositionLon
-        );
-        
-        // Filter by radius
-        if (distance > radius) continue;
-        
-        // Get the first message (usually the most important)
+
         const message = live.Messages[0];
-        
         trafficData.push({
           roadName: device.RoadName || '未知路段',
           distance: Math.round(distance),
@@ -1444,7 +1432,7 @@ export class TdxApiClient {
           direction: device.RoadDirection,
         });
       }
-      
+
       return trafficData;
     } catch (error) {
       console.error('CMS query error:', error);
@@ -1460,67 +1448,53 @@ export class TdxApiClient {
     token: string
   ): Promise<TrafficInfo[]> {
     try {
-      // Step 1: Get nearby VD devices
-      const nearbyUrl = `https://tdx.transportdata.tw/api/advanced/v2/Road/Traffic/VD/NearBy?$spatialFilter=nearby(${latitude},${longitude},${radius})&$format=JSON`;
-      
-      const nearbyResponse = await fetch(nearbyUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      
-      if (!nearbyResponse.ok) {
-        console.error(`VD NearBy API failed: ${nearbyResponse.status}`);
-        return [];
+      // Use Basic Tier City endpoints (works on Free Basic Member, cached 24h / 60s)
+      const [devicesRes, liveRes] = await Promise.all([
+        withTdxCache(`vd:devices:${city}`, 86400, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/VD/City/${city}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) {
+            console.warn(`VD City/${city} failed: ${res.status}`);
+            return [] as any[];
+          }
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.VDs || [];
+        }),
+        withTdxCache(`vd:live:${city}`, 60, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/VD/City/${city}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) {
+            console.warn(`VD Live City/${city} failed: ${res.status}`);
+            return [] as any[];
+          }
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.VDLives || [];
+        }),
+      ]);
+
+      const liveMap = new Map<string, any>();
+      for (const live of devicesRes.data.length > 0 ? liveRes.data : []) {
+        if (live.VDID) liveMap.set(live.VDID, live);
       }
-      
-      const vdDevices = await nearbyResponse.json();
-      if (!Array.isArray(vdDevices) || vdDevices.length === 0) return [];
-      
-      // Step 2: Get live flow data for the city
-      const liveUrl = `https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/VD/City/${city}?$format=JSON`;
-      
-      const liveResponse = await fetch(liveUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      
-      if (!liveResponse.ok) {
-        console.error(`VD Live API failed: ${liveResponse.status}`);
-        return [];
-      }
-      
-      const liveData = await liveResponse.json();
-      const vdLives = liveData.VDLives || [];
-      
-      // Create a map of live data
-      const liveMap = new Map();
-      vdLives.forEach((live: any) => {
-        liveMap.set(live.VDID, live);
-      });
-      
-      // Combine nearby devices with live data
+
       const trafficData: TrafficInfo[] = [];
-      
-      for (const device of vdDevices) {
-        const live = liveMap.get(device.VDID);
-        
-        // Skip if no live data
-        if (!live || !live.LinkFlows || live.LinkFlows.length === 0) {
-          continue;
-        }
-        
-        const distance = this.calculateDistance(
-          latitude,
-          longitude,
-          device.PositionLat,
-          device.PositionLon
-        );
-        
-        // Filter by radius
+      for (const device of devicesRes.data) {
+        const lat = device.PositionLat ?? device.Position?.PositionLat;
+        const lon = device.PositionLon ?? device.Position?.PositionLon;
+        if (typeof lat !== 'number' || typeof lon !== 'number') continue;
+
+        const distance = this.calculateDistance(latitude, longitude, lat, lon);
         if (distance > radius) continue;
-        
-        // Calculate average speed from all lanes
+
+        const live = liveMap.get(device.VDID);
+        if (!live || !live.LinkFlows || live.LinkFlows.length === 0) continue;
+
         let totalSpeed = 0;
         let laneCount = 0;
-        
         for (const link of live.LinkFlows) {
           if (link.Lanes) {
             for (const lane of link.Lanes) {
@@ -1531,12 +1505,12 @@ export class TdxApiClient {
             }
           }
         }
-        
+
         if (laneCount === 0) continue;
-        
+
         const avgSpeed = Math.round(totalSpeed / laneCount);
         const roadClass = device.RoadClass || 6;
-        
+
         trafficData.push({
           roadName: device.RoadName || '未知路段',
           distance: Math.round(distance),
@@ -1545,7 +1519,7 @@ export class TdxApiClient {
           roadClass,
         });
       }
-      
+
       return trafficData;
     } catch (error) {
       console.error('VD query error:', error);
@@ -1743,17 +1717,19 @@ export class TdxApiClient {
             const name = (p.name || '').toLowerCase();
             const id = String(p.id || '').toLowerCase();
             const addr = (p.address || '').toLowerCase();
-            return id === trimmed || name.includes(trimmed) || addr.includes(trimmed);
+            return id === trimmed || `tpe${id.padStart(4, '0')}` === trimmed || name.includes(trimmed) || addr.includes(trimmed);
           })
           .slice(0, 10)
           .map((p: any) => {
-            const avail = availMap.get(String(p.id));
+            const rawId = String(p.id);
+            const paddedId = `TPE${rawId.padStart(4, '0')}`;
+            const avail = availMap.get(rawId) || availMap.get(paddedId);
             const coords = this.twd97ToWgs84(Number(p.tw97x || 0), Number(p.tw97y || 0));
             const fareDesc = p.payex || '';
             const fareInfo = this.parseFareInfo(fareDesc);
             return {
-              id: `TPE-${p.id}`,
-              name: p.name || p.id,
+              id: paddedId,
+              name: p.name || rawId,
               address: p.address || '',
               latitude: coords.lat,
               longitude: coords.lon,
@@ -1768,10 +1744,9 @@ export class TdxApiClient {
               serviceTime: p.serviceTime || '',
               hourlyRate: fareInfo.hourlyRate,
               monthlyRate: fareInfo.monthlyRate,
-              chargingSpaces: Number(p.ChargingStation || 0) || undefined,
-              handicapSpaces: Number(p.Handicap_First || 0) || undefined,
-              womenChildrenSpaces: Number(p.Pregnancy_First || 0) || undefined,
-              heavyMotorcycleSpaces: Number(p.totalmotor || 0) || undefined,
+              chargingSpaces: avail?.ChargeStation > 0 ? Number(avail.ChargeStation) : undefined,
+              handicapSpaces: avail?.availablehandicap >= 0 ? Number(avail.availablehandicap) : undefined,
+              womenChildrenSpaces: avail?.availablepregnancy >= 0 ? Number(avail.availablepregnancy) : undefined,
             } as ParkingInfo;
           });
 
@@ -1869,9 +1844,9 @@ export class TdxApiClient {
   }> {
     const token = await this.getAccessToken();
 
-    // 1. Static Freeway Sections (cached 24h)
+    // 1. Static Freeway Sections (cached 24h) - use v2 key so old empty/partial cache isn't reused
     const sectionMap = (
-      await withTdxCache('freeway:sections', 86400, async () => {
+      await withTdxCache('freeway:sections:v2', 86400, async () => {
         const res = await fetch(
           'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Section/Freeway?$format=JSON',
           { headers: { Authorization: `Bearer ${token}` } }
@@ -1881,14 +1856,24 @@ export class TdxApiClient {
           return {} as Record<string, any>;
         }
         const json = await res.json();
-        const list = Array.isArray(json) ? json : json.Sections || [];
+        const list = Array.isArray(json)
+          ? json
+          : json.Sections || json.SectionList || Object.values(json).find(Array.isArray) || [];
         const map: Record<string, any> = {};
+        const toText = (v: any) => (typeof v === 'string' ? v : v?.Zh_tw || v?.En || '');
         for (const s of list) {
           if (s.SectionID) {
+            const road = toText(s.RoadName);
+            const start = toText(s.SectionStart || s.Start);
+            const end = toText(s.SectionEnd || s.End);
+            const sectionDesc =
+              toText(s.SectionName) ||
+              toText(s.RoadSection) ||
+              (start && end ? `${start}－${end}` : s.SectionID);
             map[s.SectionID] = {
-              name: s.SectionName || s.SectionID,
-              road: s.RoadName || '',
-              direction: s.RoadDirection || '',
+              name: sectionDesc,
+              road,
+              direction: toText(s.RoadDirection),
             };
           }
         }
@@ -1928,6 +1913,15 @@ export class TdxApiClient {
       })
     ).data;
 
+    const deriveRoadFromId = (id: string): string => {
+      const m = String(id).match(/^N(\d+)/i);
+      if (m) return `國道${m[1]}號`;
+      if (/^0001|^1000/.test(id)) return '國道1號';
+      if (/^0003|^3000/.test(id)) return '國道3號';
+      if (/^0005|^5000/.test(id)) return '國道5號';
+      return '';
+    };
+
     const normalizeNum = (s: string) =>
       s
         .replace(/國道1號|國一/g, '國道一號')
@@ -1942,6 +1936,7 @@ export class TdxApiClient {
     const sections = liveList
       .map((item: any) => {
         const meta = sectionMap[item.SectionID] || {};
+        const roadName = meta.road || deriveRoadFromId(item.SectionID);
         const speed = Number(item.TravelSpeed ?? -1);
         const levelNum = Number(item.CongestionLevel ?? 1);
         const levelLabel =
@@ -1955,7 +1950,7 @@ export class TdxApiClient {
         return {
           section_id: item.SectionID,
           section_name: meta.name || item.SectionID,
-          road_name: meta.road || '',
+          road_name: roadName,
           direction: meta.direction || '',
           travel_speed_kmh: speed,
           congestion_level: levelLabel,
@@ -1968,7 +1963,8 @@ export class TdxApiClient {
         if (!filterNorm) return true;
         return (
           normalizeNum(s.road_name).includes(filterNorm) ||
-          normalizeNum(s.section_name).includes(filterNorm)
+          normalizeNum(s.section_name).includes(filterNorm) ||
+          s.section_id.toLowerCase().includes(filterNorm)
         );
       });
 

@@ -2,6 +2,8 @@
 // Primary provider: Google Maps (preview/search API) for high compatibility and accuracy in Taiwan.
 // Secondary provider: Nominatim (OpenStreetMap) fallback.
 
+import { sha256Hex, withTdxCache } from './tdx-cache.ts';
+
 export interface GeocodeResult {
   latitude: number;
   longitude: number;
@@ -453,14 +455,22 @@ export async function resolveAnyLocation(input: string): Promise<GeocodeResult |
     }
   }
 
-  // 2. Map / short URL
-  if (/^https?:\/\//i.test(trimmed) || isMapsUrl(trimmed)) {
-    const urlMatch = trimmed.match(/(https?:\/\/[^\s]+)/i);
-    const url = urlMatch ? urlMatch[1] : trimmed;
-    const urlRes = await resolveMapsUrlWithRedirect(url);
-    if (urlRes) return urlRes;
-  }
+  // 2. Cached resolution (24h TTL, does not count against TDX quota)
+  const keyHash = await sha256Hex(trimmed.toLowerCase());
+  const { data } = await withTdxCache<GeocodeResult | null>(
+    `geo:${keyHash}`,
+    86400,
+    async () => {
+      if (/^https?:\/\//i.test(trimmed) || isMapsUrl(trimmed)) {
+        const urlMatch = trimmed.match(/(https?:\/\/[^\s]+)/i);
+        const url = urlMatch ? urlMatch[1] : trimmed;
+        const urlRes = await resolveMapsUrlWithRedirect(url);
+        if (urlRes) return urlRes;
+      }
+      return await searchPoi(trimmed);
+    },
+    false
+  );
 
-  // 3. POI / address
-  return await searchPoi(trimmed);
+  return data;
 }

@@ -7,8 +7,8 @@
 import { getCachedTdxToken, getSharedSupabase, sha256Hex } from '../_shared/tdx-cache.ts';
 import { validateToken } from './oauth.ts';
 
-export const TRIAL_BURST_PER_MIN = 3;
-export const TRIAL_DAILY_PER_IP = 8;
+export const TRIAL_BURST_PER_MIN = 6;
+export const TRIAL_DAILY_PER_IP = 30;
 export const TRIAL_GLOBAL_DAILY_CAP = 80;
 export const TRAFFIC_PORTAL_URL = 'https://mcp.ixo.app/traffic';
 
@@ -179,13 +179,12 @@ export async function checkAndConsumeTrialQuota(ipHash: string): Promise<{
       };
     }
 
-    const newDaily = prevDaily + 1;
+    // Always record minute burst hit (even on cache hit)
     const newMinute = prevMinute + 1;
-
     await supabase.from('mcp_trial_usage').upsert({
       ip_hash: ipHash,
       usage_date: taipeiDate,
-      daily_count: newDaily,
+      daily_count: prevDaily,
       minute_window: currentMinute,
       minute_count: newMinute,
       updated_at: now.toISOString(),
@@ -193,12 +192,44 @@ export async function checkAndConsumeTrialQuota(ipHash: string): Promise<{
 
     return {
       allowed: true,
-      remainingDaily: Math.max(0, TRIAL_DAILY_PER_IP - newDaily),
+      remainingDaily: Math.max(0, TRIAL_DAILY_PER_IP - prevDaily),
     };
   } catch (err) {
     // Graceful fallback if migration 013 hasn't been applied yet
     console.warn('Trial quota check skipped due to DB error:', err);
     return { allowed: true, remainingDaily: TRIAL_DAILY_PER_IP };
+  }
+}
+
+/**
+ * Increment daily trial count only when an uncached upstream TDX request was made.
+ */
+export async function recordTrialUpstreamHit(ipHash: string): Promise<number | undefined> {
+  const supabase = getSharedSupabase();
+  if (!supabase) return undefined;
+
+  const now = new Date();
+  const taipeiDate = new Date(now.getTime() + 8 * 3600 * 1000).toISOString().split('T')[0];
+  try {
+    const { data: row } = await supabase
+      .from('mcp_trial_usage')
+      .select('daily_count, minute_window, minute_count')
+      .eq('ip_hash', ipHash)
+      .eq('usage_date', taipeiDate)
+      .maybeSingle();
+
+    const newDaily = (row?.daily_count || 0) + 1;
+    await supabase.from('mcp_trial_usage').upsert({
+      ip_hash: ipHash,
+      usage_date: taipeiDate,
+      daily_count: newDaily,
+      minute_window: row?.minute_window || now.toISOString(),
+      minute_count: row?.minute_count || 1,
+      updated_at: now.toISOString(),
+    });
+    return Math.max(0, TRIAL_DAILY_PER_IP - newDaily);
+  } catch {
+    return undefined;
   }
 }
 
