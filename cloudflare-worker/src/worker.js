@@ -109,11 +109,6 @@ function renderHubHtml() {
       <h2>🚗 TrafficBot 台灣停車與交通 MCP</h2>
       <p>即時路外/路邊車位、充電樁、限高費率、YouBike 2.0、市區與國道即時路況。支援免註冊試用與 TDX 金鑰綁定。</p>
     </a>
-    <div class="card disabled">
-      <span class="badge soon">COMING SOON</span>
-      <h2>🪪 SecBizCard MCP</h2>
-      <p>保留給 SecBizCard 服務擴充使用。</p>
-    </div>
   </div>
   <footer>Powered by <a href="https://ixo.app">ixo.app</a> · Cloudflare Workers + Supabase Edge</footer>
 </div>
