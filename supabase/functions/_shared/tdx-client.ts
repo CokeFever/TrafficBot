@@ -1689,7 +1689,69 @@ export class TdxApiClient {
     const token = await this.getAccessToken();
     const trimmed = query.trim().toLowerCase();
 
-    // For Taipei, also check TCMSV open data (covers many major city lots with full metadata)
+    // 1. Primary: Live TDX City Availability + Static CarPark metadata (same live source as find_parking)
+    const availList = (
+      await withTdxCache(`avail:${city}`, 60, () => this.getParkingAvailability(city, token))
+    ).data;
+
+    const staticLots = (
+      await withTdxCache(`carparks:${city}`, 86400, async () => {
+        const res = await fetch(
+          `https://tdx.transportdata.tw/api/basic/v1/Parking/OffStreet/CarPark/City/${city}?$format=JSON`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return [] as any[];
+        const json = await res.json();
+        return Array.isArray(json) ? json : json.CarParks || [];
+      })
+    ).data;
+
+    const staticMap = new Map<string, any>();
+    for (const lot of staticLots) {
+      if (lot.CarParkID) staticMap.set(lot.CarParkID, lot);
+    }
+
+    const matches = availList.filter((a) => {
+      const st = staticMap.get(a.CarParkID);
+      const name = (a.CarParkName?.Zh_tw || st?.CarParkName?.Zh_tw || '').toLowerCase();
+      const id = (a.CarParkID || '').toLowerCase();
+      const addr = (a.Address || st?.Address || '').toLowerCase();
+      return id === trimmed || name.includes(trimmed) || addr.includes(trimmed);
+    });
+
+    if (matches.length > 0) {
+      return matches.slice(0, 10).map((a) => {
+        const st = staticMap.get(a.CarParkID);
+        const pos = a.CarParkPosition || st?.CarParkPosition || st?.Position;
+        const fareDesc =
+          (typeof st?.FareDescription === 'string'
+            ? st.FareDescription
+            : st?.FareDescription?.Zh_tw) ||
+          a.FareDescription ||
+          '';
+        const fareInfo = this.parseFareInfo(fareDesc);
+        return {
+          id: a.CarParkID,
+          name: a.CarParkName?.Zh_tw || st?.CarParkName?.Zh_tw || a.CarParkID,
+          address: a.Address || st?.Address || '',
+          latitude: pos?.PositionLat || 0,
+          longitude: pos?.PositionLon || 0,
+          distance: 0,
+          totalSpaces: a.TotalSpaces ?? st?.TotalSpaces ?? 0,
+          availableSpaces: a.AvailableSpaces ?? -1,
+          fareInfo: fareDesc || '收費資訊未提供',
+          updateTime: a.UpdateTime || '',
+          parkingCategory: 'offstreet',
+          description: a.Description || st?.Description || '',
+          fareDescription: fareDesc,
+          serviceTime: a.ServiceTime || st?.ServiceTime || '',
+          hourlyRate: fareInfo.hourlyRate,
+          monthlyRate: fareInfo.monthlyRate,
+        };
+      });
+    }
+
+    // 2. Fallback for Taipei if TDX didn't match
     if (city === 'Taipei') {
       try {
         const [descData, availData] = await Promise.all([
@@ -1754,70 +1816,11 @@ export class TdxApiClient {
 
         if (tcmsvMatches.length > 0) return tcmsvMatches;
       } catch (err) {
-        console.warn('TCMSV checkParkingLot fallback to TDX:', err);
+        console.warn('TCMSV checkParkingLot fallback failed:', err);
       }
     }
 
-    // Cache city-wide availability for 60s to protect quota
-    const availList = (
-      await withTdxCache(`avail:${city}`, 60, () => this.getParkingAvailability(city, token))
-    ).data;
-
-    // Also fetch city static CarPark list (cached 24h) for richer metadata (address, fare, description, coordinates)
-    const staticLots = (
-      await withTdxCache(`carparks:${city}`, 86400, async () => {
-        const res = await fetch(
-          `https://tdx.transportdata.tw/api/basic/v1/Parking/OffStreet/CarPark/City/${city}?$format=JSON`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (!res.ok) return [] as any[];
-        const json = await res.json();
-        return Array.isArray(json) ? json : json.CarParks || [];
-      })
-    ).data;
-
-    const staticMap = new Map<string, any>();
-    for (const lot of staticLots) {
-      if (lot.CarParkID) staticMap.set(lot.CarParkID, lot);
-    }
-
-    const matches = availList.filter((a) => {
-      const name = (a.CarParkName?.Zh_tw || '').toLowerCase();
-      const id = (a.CarParkID || '').toLowerCase();
-      const st = staticMap.get(a.CarParkID);
-      const addr = (a.Address || st?.Address || '').toLowerCase();
-      return id === trimmed || name.includes(trimmed) || addr.includes(trimmed);
-    });
-
-    return matches.slice(0, 10).map((a) => {
-      const st = staticMap.get(a.CarParkID);
-      const pos = a.CarParkPosition || st?.CarParkPosition || st?.Position;
-      const fareDesc =
-        (typeof st?.FareDescription === 'string'
-          ? st.FareDescription
-          : st?.FareDescription?.Zh_tw) ||
-        a.FareDescription ||
-        '';
-      const fareInfo = this.parseFareInfo(fareDesc);
-      return {
-        id: a.CarParkID,
-        name: a.CarParkName?.Zh_tw || st?.CarParkName?.Zh_tw || a.CarParkID,
-        address: a.Address || st?.Address || '',
-        latitude: pos?.PositionLat || 0,
-        longitude: pos?.PositionLon || 0,
-        distance: 0,
-        totalSpaces: a.TotalSpaces ?? st?.TotalSpaces ?? 0,
-        availableSpaces: a.AvailableSpaces ?? -1,
-        fareInfo: fareDesc || '收費資訊未提供',
-        updateTime: a.UpdateTime || '',
-        parkingCategory: 'offstreet',
-        description: a.Description || st?.Description || '',
-        fareDescription: fareDesc,
-        serviceTime: a.ServiceTime || st?.ServiceTime || '',
-        hourlyRate: fareInfo.hourlyRate,
-        monthlyRate: fareInfo.monthlyRate,
-      };
-    });
+    return [];
   }
 
   /**
@@ -1977,16 +1980,30 @@ export class TdxApiClient {
       .slice(0, 25);
 
     const cmsAlerts = cmsList
-      .flatMap((c: any) =>
-        (c.Messages || [])
-          .filter((m: any) => m.Text && (m.Type === 2 || m.Type === 3 || m.Type === 4 || filterNorm))
+      .flatMap((c: any) => {
+        const cmsId = String(c.CMSID || '');
+        const cmsRoadMatch = cmsId.match(/CMS-N(\d+)/i);
+        const derivedRoad = cmsRoadMatch ? `國道${cmsRoadMatch[1]}號` : '';
+        const roadName = c.RoadName || derivedRoad;
+        return (c.Messages || [])
+          .filter((m: any) => {
+            if (!m.Text) return false;
+            if (filterNorm) {
+              return (
+                normalizeNum(roadName).includes(filterNorm) ||
+                normalizeNum(m.Text).includes(filterNorm) ||
+                cmsId.toLowerCase().includes(filterNorm)
+              );
+            }
+            return m.Type === 2 || m.Type === 3 || m.Type === 4;
+          })
           .map((m: any) => ({
-            cms_id: c.CMSID,
-            road_name: c.RoadName || '',
+            cms_id: cmsId,
+            road_name: roadName,
             message: m.Text,
             message_type: m.Type ?? 0,
-          }))
-      )
+          }));
+      })
       .slice(0, 15);
 
     return {
