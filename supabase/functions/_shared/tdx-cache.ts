@@ -142,7 +142,16 @@ export async function withTdxCache<T>(
 
   const freshData = await fetcher();
 
-  if (supabase && freshData !== null && freshData !== undefined) {
+  const isNonEmpty =
+    freshData !== null &&
+    freshData !== undefined &&
+    (Array.isArray(freshData)
+      ? freshData.length > 0
+      : typeof freshData === 'object'
+      ? Object.keys(freshData as Record<string, unknown>).length > 0
+      : true);
+
+  if (supabase && isNonEmpty) {
     try {
       await supabase.from('tdx_cache').upsert({
         cache_key: cacheKey,

@@ -1613,9 +1613,42 @@ export class TdxApiClient {
     }>
   > {
     const token = await this.getAccessToken();
-    const cacheKey = `bike:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${radius}`;
+    const city = this.getCityFromCoordinates(latitude, longitude);
 
-    const { data } = await withTdxCache(cacheKey, 60, async () => {
+    let stations: any[] = [];
+    let avails: any[] = [];
+
+    if (city) {
+      // Use Basic Tier City endpoints (works on Free Basic Member, cached 24h/60s)
+      const [stRes, avRes] = await Promise.all([
+        withTdxCache(`bike:stations:${city}`, 86400, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Bike/Station/City/${city}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) {
+            console.warn(`Bike Station City/${city} failed: ${res.status}`);
+            return [] as any[];
+          }
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.Stations || [];
+        }),
+        withTdxCache(`bike:avail:${city}`, 60, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Bike/Availability/City/${city}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) {
+            console.warn(`Bike Availability City/${city} failed: ${res.status}`);
+            return [] as any[];
+          }
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.Availabilities || [];
+        }),
+      ]);
+      stations = stRes.data;
+      avails = avRes.data;
+    } else {
       const spatial = `nearby(${latitude},${longitude},${radius})`;
       const [stationRes, availRes] = await Promise.all([
         fetch(
@@ -1627,51 +1660,49 @@ export class TdxApiClient {
           { headers: { Authorization: `Bearer ${token}` } }
         ),
       ]);
+      stations = stationRes.ok ? await stationRes.json() : [];
+      avails = availRes.ok ? await availRes.json() : [];
+    }
 
-      const stations: any[] = stationRes.ok ? await stationRes.json() : [];
-      const avails: any[] = availRes.ok ? await availRes.json() : [];
-      const availMap = new Map<string, any>();
-      for (const a of Array.isArray(avails) ? avails : []) {
-        if (a.StationUID) availMap.set(a.StationUID, a);
-      }
+    const availMap = new Map<string, any>();
+    for (const a of Array.isArray(avails) ? avails : []) {
+      if (a.StationUID) availMap.set(a.StationUID, a);
+    }
 
-      const merged = (Array.isArray(stations) ? stations : [])
-        .map((st: any) => {
-          const pos = st.StationPosition;
-          if (!pos?.PositionLat || !pos?.PositionLon) return null;
-          const avail = availMap.get(st.StationUID);
-          const dist = Math.round(
-            this.calculateDistance(latitude, longitude, pos.PositionLat, pos.PositionLon)
-          );
-          const statusMap: Record<number, string> = {
-            0: 'stopped',
-            1: 'normal',
-            2: 'suspended',
-          };
-          return {
-            station_uid: st.StationUID,
-            station_id: st.StationID,
-            name: st.StationName?.Zh_tw || st.StationName?.En || st.StationID,
-            address: st.StationAddress?.Zh_tw || st.StationAddress?.En || '',
-            distance_m: dist,
-            available_rent_bikes: avail?.AvailableRentBikes ?? -1,
-            available_return_bikes: avail?.AvailableReturnBikes ?? -1,
-            general_bikes: avail?.AvailableRentBikesDetail?.GeneralBikes,
-            electric_bikes: avail?.AvailableRentBikesDetail?.ElectricBikes,
-            total_capacity: st.BikesCapacity,
-            service_status: statusMap[avail?.ServiceStatus ?? 1] || 'normal',
-            update_time: avail?.UpdateTime || avail?.SrcUpdateTime,
-            latitude: pos.PositionLat,
-            longitude: pos.PositionLon,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null)
-        .sort((a, b) => a.distance_m - b.distance_m);
+    const statusMap: Record<number, string> = {
+      0: 'stopped',
+      1: 'normal',
+      2: 'suspended',
+    };
 
-      return merged;
-    });
-
-    return data;
+    return (Array.isArray(stations) ? stations : [])
+      .map((st: any) => {
+        const pos = st.StationPosition;
+        if (!pos?.PositionLat || !pos?.PositionLon) return null;
+        const dist = Math.round(
+          this.calculateDistance(latitude, longitude, pos.PositionLat, pos.PositionLon)
+        );
+        if (dist > radius) return null;
+        const avail = availMap.get(st.StationUID);
+        return {
+          station_uid: st.StationUID,
+          station_id: st.StationID,
+          name: st.StationName?.Zh_tw || st.StationName?.En || st.StationID,
+          address: st.StationAddress?.Zh_tw || st.StationAddress?.En || '',
+          distance_m: dist,
+          available_rent_bikes: avail?.AvailableRentBikes ?? -1,
+          available_return_bikes: avail?.AvailableReturnBikes ?? -1,
+          general_bikes: avail?.AvailableRentBikesDetail?.GeneralBikes,
+          electric_bikes: avail?.AvailableRentBikesDetail?.ElectricBikes,
+          total_capacity: st.BikesCapacity,
+          service_status: statusMap[avail?.ServiceStatus ?? 1] || 'normal',
+          update_time: avail?.UpdateTime || avail?.SrcUpdateTime,
+          latitude: pos.PositionLat,
+          longitude: pos.PositionLon,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => a.distance_m - b.distance_m);
   }
 
   /**
@@ -1683,6 +1714,72 @@ export class TdxApiClient {
   ): Promise<ParkingInfo[]> {
     const token = await this.getAccessToken();
     const trimmed = query.trim().toLowerCase();
+
+    // For Taipei, also check TCMSV open data (covers many major city lots with full metadata)
+    if (city === 'Taipei') {
+      try {
+        const [descData, availData] = await Promise.all([
+          withTdxCache('tcmsv:desc', 86400, async () => {
+            const res = await fetch('https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_alldesc.json');
+            if (!res.ok) return [] as any[];
+            const json = await res.json();
+            return json.data?.park || [];
+          }),
+          withTdxCache('tcmsv:avail', 60, async () => {
+            const res = await fetch('https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_allavailable.json');
+            if (!res.ok) return [] as any[];
+            const json = await res.json();
+            return json.data?.park || [];
+          }),
+        ]);
+
+        const availMap = new Map<string, any>();
+        for (const a of availData.data) {
+          if (a.id) availMap.set(String(a.id), a);
+        }
+
+        const tcmsvMatches = descData.data
+          .filter((p: any) => {
+            const name = (p.name || '').toLowerCase();
+            const id = String(p.id || '').toLowerCase();
+            const addr = (p.address || '').toLowerCase();
+            return id === trimmed || name.includes(trimmed) || addr.includes(trimmed);
+          })
+          .slice(0, 10)
+          .map((p: any) => {
+            const avail = availMap.get(String(p.id));
+            const coords = this.twd97ToWgs84(Number(p.tw97x || 0), Number(p.tw97y || 0));
+            const fareDesc = p.payex || '';
+            const fareInfo = this.parseFareInfo(fareDesc);
+            return {
+              id: `TPE-${p.id}`,
+              name: p.name || p.id,
+              address: p.address || '',
+              latitude: coords.lat,
+              longitude: coords.lon,
+              distance: 0,
+              totalSpaces: Number(p.totalcar ?? 0),
+              availableSpaces: avail?.availablecar !== undefined ? Number(avail.availablecar) : -1,
+              fareInfo: fareDesc || '收費資訊未提供',
+              updateTime: avail?.updatetime || '',
+              parkingCategory: 'offstreet' as const,
+              description: p.summary || '',
+              fareDescription: fareDesc,
+              serviceTime: p.serviceTime || '',
+              hourlyRate: fareInfo.hourlyRate,
+              monthlyRate: fareInfo.monthlyRate,
+              chargingSpaces: Number(p.ChargingStation || 0) || undefined,
+              handicapSpaces: Number(p.Handicap_First || 0) || undefined,
+              womenChildrenSpaces: Number(p.Pregnancy_First || 0) || undefined,
+              heavyMotorcycleSpaces: Number(p.totalmotor || 0) || undefined,
+            } as ParkingInfo;
+          });
+
+        if (tcmsvMatches.length > 0) return tcmsvMatches;
+      } catch (err) {
+        console.warn('TCMSV checkParkingLot fallback to TDX:', err);
+      }
+    }
 
     // Cache city-wide availability for 60s to protect quota
     const availList = (
@@ -1779,7 +1876,10 @@ export class TdxApiClient {
           'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Section/Freeway?$format=JSON',
           { headers: { Authorization: `Bearer ${token}` } }
         );
-        if (!res.ok) return {} as Record<string, any>;
+        if (!res.ok) {
+          console.warn(`Freeway Section API failed: ${res.status}`);
+          return {} as Record<string, any>;
+        }
         const json = await res.json();
         const list = Array.isArray(json) ? json : json.Sections || [];
         const map: Record<string, any> = {};
@@ -1803,7 +1903,10 @@ export class TdxApiClient {
           'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/Freeway?$format=JSON',
           { headers: { Authorization: `Bearer ${token}` } }
         );
-        if (!res.ok) return [] as any[];
+        if (!res.ok) {
+          console.warn(`Freeway Live API failed: ${res.status}`);
+          return [] as any[];
+        }
         const json = await res.json();
         return Array.isArray(json) ? json : json.LiveTraffics || [];
       })
@@ -1813,16 +1916,28 @@ export class TdxApiClient {
     const cmsList = (
       await withTdxCache('freeway:cms', 60, async () => {
         const res = await fetch(
-          'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/CMS/Live/Freeway?$format=JSON',
+          'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/CMS/Freeway?$format=JSON',
           { headers: { Authorization: `Bearer ${token}` } }
         );
-        if (!res.ok) return [] as any[];
+        if (!res.ok) {
+          console.warn(`Freeway CMS API failed: ${res.status}`);
+          return [] as any[];
+        }
         const json = await res.json();
         return Array.isArray(json) ? json : json.CMSLives || [];
       })
     ).data;
 
-    const filterNorm = freewayNameFilter?.trim().toLowerCase() || '';
+    const normalizeNum = (s: string) =>
+      s
+        .replace(/國道1號|國一/g, '國道一號')
+        .replace(/國道2號|國二/g, '國道二號')
+        .replace(/國道3號|國三/g, '國道三號')
+        .replace(/國道4號|國四/g, '國道四號')
+        .replace(/國道5號|國五/g, '國道五號')
+        .toLowerCase();
+
+    const filterNorm = freewayNameFilter ? normalizeNum(freewayNameFilter.trim()) : '';
 
     const sections = liveList
       .map((item: any) => {
@@ -1852,8 +1967,8 @@ export class TdxApiClient {
       .filter((s: any) => {
         if (!filterNorm) return true;
         return (
-          s.road_name.toLowerCase().includes(filterNorm) ||
-          s.section_name.toLowerCase().includes(filterNorm)
+          normalizeNum(s.road_name).includes(filterNorm) ||
+          normalizeNum(s.section_name).includes(filterNorm)
         );
       });
 
