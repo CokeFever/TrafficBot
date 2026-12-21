@@ -4,7 +4,7 @@
 
 import { TdxApiClient } from '../_shared/tdx-client.ts';
 import type { ParkingInfo, TrafficInfo } from '../_shared/tdx-client.ts';
-import { runWithTdxTracker } from '../_shared/tdx-cache.ts';
+import { getSharedSupabase, runWithTdxTracker } from '../_shared/tdx-cache.ts';
 import { resolveLocation } from './geocode.ts';
 import {
   checkAndConsumeTrialQuota,
@@ -178,6 +178,7 @@ async function authorizeToolCall(
 
 async function executeWithTrialTracking(
   ctx: any,
+  toolName: string,
   fn: (client: TdxApiClient) => Promise<{ ok: true; payload: Record<string, unknown> } | { ok: false; errorPayload: Record<string, unknown> }>
 ) {
   const gate = await authorizeToolCall(ctx);
@@ -195,6 +196,23 @@ async function executeWithTrialTracking(
     if (gate.auth.mode === 'trial' && gate.auth.ipHash && !cacheHit) {
       const updated = await recordTrialUpstreamHit(gate.auth.ipHash);
       if (updated !== undefined) remainingDaily = updated;
+    }
+
+    // Best-effort usage log to query_logs for daily MCP report
+    const supabase = getSharedSupabase();
+    if (supabase) {
+      const actorId =
+        gate.auth.mode === 'personal'
+          ? `mcp_personal:${gate.auth.tokenLabel || 'token'}`
+          : `mcp_trial:${(gate.auth.ipHash || 'anon').slice(0, 12)}`;
+      supabase
+        .from('query_logs')
+        .insert({
+          user_id: actorId,
+          query_type: `mcp:${toolName}`,
+          is_trial: gate.auth.mode === 'trial',
+        })
+        .then(() => {});
     }
 
     return textResult({
@@ -265,7 +283,7 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, async (client) => {
+      return await executeWithTrialTracking(ctx, 'query_traffic', async (client) => {
         const location = String(args?.location ?? '');
         const radius = normalizeRadius(args?.radius, 1000);
         const vehicleType = (args?.vehicle_type as string) || 'all';
@@ -378,7 +396,7 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, async (client) => {
+      return await executeWithTrialTracking(ctx, 'check_parking_lot', async (client) => {
         const lotQuery = String(args?.lot_name_or_id ?? '').trim();
         const city = String(args?.city ?? 'Taipei').trim() || 'Taipei';
         if (!lotQuery) {
@@ -434,7 +452,7 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, async (client) => {
+      return await executeWithTrialTracking(ctx, 'find_bikeshare', async (client) => {
         const location = String(args?.location ?? '');
         const radius = Math.min(2000, normalizeRadius(args?.radius, 800));
 
@@ -498,7 +516,7 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, async (client) => {
+      return await executeWithTrialTracking(ctx, 'query_traffic', async (client) => {
         const location = String(args?.location ?? '');
         const radius = normalizeRadius(args?.radius, 1000);
 
@@ -560,7 +578,7 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, async (client) => {
+      return await executeWithTrialTracking(ctx, 'query_freeway', async (client) => {
         const filter = args?.freeway_name ? String(args.freeway_name) : undefined;
         try {
           const freewayData = await client.queryFreewayTraffic(filter);

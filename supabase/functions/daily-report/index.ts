@@ -87,74 +87,101 @@ Deno.serve(async (req) => {
     const startOfDay = new Date(`${yesterdayStr}T00:00:00+08:00`).toISOString();
     const endOfDay = new Date(`${yesterdayStr}T23:59:59+08:00`).toISOString();
 
-    console.log(`Generating report for: ${yesterdayStr} (${startOfDay} ~ ${endOfDay})`);
+    console.log(`Generating MCP report for: ${yesterdayStr} (${startOfDay} ~ ${endOfDay})`);
 
-    // 1. Total registered users (with API key configured)
-    const { count: totalUsers } = await supabase
-      .from('user_configs')
-      .select('*', { count: 'exact', head: true });
+    // 1. Live MCP Endpoint Health Check (https://mcp.ixo.app/traffic/mcp)
+    let mcpHealthLine = '🟢 MCP 端點：正常';
+    try {
+      const mcpStart = Date.now();
+      const mcpRes = await fetch('https://mcp.ixo.app/traffic/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-11-25',
+            capabilities: {},
+            clientInfo: { name: 'daily-healthcheck', version: '1.0' },
+          },
+        }),
+      });
+      const elapsedMs = Date.now() - mcpStart;
+      const sid = mcpRes.headers.get('mcp-session-id');
+      if (mcpRes.ok && sid) {
+        mcpHealthLine = `🟢 MCP 端點：正常 (${mcpRes.status}, ${elapsedMs}ms)`;
+      } else {
+        mcpHealthLine = `🔴 MCP 端點：異常 (HTTP ${mcpRes.status}, sid=${sid ? 'ok' : 'missing'})`;
+      }
+    } catch (e) {
+      mcpHealthLine = `🔴 MCP 端點：連線失敗（${String(e)}）`;
+    }
 
-    // 2. Total trial users ever
-    const { count: totalTrialUsers } = await supabase
-      .from('trial_usage')
-      .select('*', { count: 'exact', head: true });
-
-    // 3. Yesterday's queries from query_logs
-    const { data: yesterdayLogs, count: totalQueriesYesterday } = await supabase
+    // 2. Yesterday's MCP tool usage from query_logs (query_type LIKE 'mcp:%')
+    const { data: yesterdayMcpLogs } = await supabase
       .from('query_logs')
-      .select('*', { count: 'exact' })
+      .select('user_id, query_type, is_trial')
+      .like('query_type', 'mcp:%')
       .gte('created_at', startOfDay)
       .lte('created_at', endOfDay);
 
-    // 4. Count by type
-    const parkingQueries = yesterdayLogs?.filter((log: any) => log.query_type === 'parking').length || 0;
-    const trafficQueries = yesterdayLogs?.filter((log: any) => log.query_type === 'traffic').length || 0;
+    const mcpTotal = yesterdayMcpLogs?.length || 0;
+    const countTool = (name: string) =>
+      yesterdayMcpLogs?.filter((l: any) => l.query_type === `mcp:${name}`).length || 0;
+    const mcpUniqueActors = new Set(yesterdayMcpLogs?.map((l: any) => l.user_id) || []).size;
+    const mcpTrialCalls = yesterdayMcpLogs?.filter((l: any) => l.is_trial).length || 0;
+    const mcpPersonalCalls = yesterdayMcpLogs?.filter((l: any) => !l.is_trial).length || 0;
 
-    // 5. Unique active users yesterday
-    const uniqueUsers = new Set(yesterdayLogs?.map((log: any) => log.user_id) || []);
-    const activeUsersYesterday = uniqueUsers.size;
+    // 3. Yesterday's uncached anonymous trial TDX upstream hits (mcp_trial_usage)
+    const { data: trialRows } = await supabase
+      .from('mcp_trial_usage')
+      .select('ip_hash, daily_count')
+      .eq('usage_date', yesterdayStr);
 
-    // 6. Trial vs API key users
-    const trialQueries = yesterdayLogs?.filter((log: any) => log.is_trial).length || 0;
-    const apiKeyQueries = yesterdayLogs?.filter((log: any) => !log.is_trial).length || 0;
+    const trialIpCount = trialRows?.length || 0;
+    const trialUpstreamHits = trialRows?.reduce((sum: number, r: any) => sum + (r.daily_count || 0), 0) || 0;
 
-    // 7. Platform breakdown
-    const telegramQueries = yesterdayLogs?.filter((log: any) => !log.user_id.startsWith('line_')).length || 0;
-    const lineQueries = yesterdayLogs?.filter((log: any) => log.user_id.startsWith('line_')).length || 0;
-    const telegramUsers = new Set(yesterdayLogs?.filter((log: any) => !log.user_id.startsWith('line_')).map((log: any) => log.user_id) || []);
-    const lineUsers = new Set(yesterdayLogs?.filter((log: any) => log.user_id.startsWith('line_')).map((log: any) => log.user_id) || []);
+    // 4. Bound personal Bearer tokens (mcp_api_tokens) & active cache entries (tdx_cache)
+    const { count: totalBoundTokens } = await supabase
+      .from('mcp_api_tokens')
+      .select('*', { count: 'exact', head: true })
+      .eq('revoked', false);
 
-    // Verify (and auto-repair) the Telegram webhook before reporting health,
-    // so the daily report reflects whether the bot can actually receive
-    // commands — not a hard-coded "正常運行中".
+    const { count: activeCacheCount } = await supabase
+      .from('tdx_cache')
+      .select('*', { count: 'exact', head: true })
+      .gt('expires_at', now.toISOString());
+
+    // 5. Legacy Telegram webhook status (kept until 2027/02/27 bot sunset)
     const webhookStatus = await checkAndRepairWebhook(botToken, supabaseUrl);
 
-    // Build report message
+    // Build MCP-focused daily report
     const report = `
-📊 泊車小弟 每日報表
+📊 ixo.app Traffic MCP 每日報表
 ━━━━━━━━━━━━━━━━
 📅 統計日期：${yesterdayStr}
 
-📈 昨日使用統計：
-• 總查詢次數：${totalQueriesYesterday || 0} 次
-• 停車查詢：${parkingQueries} 次
-• 路況查詢：${trafficQueries} 次
-• 活躍用戶：${activeUsersYesterday} 人
+📈 昨日 MCP 用量：
+• 總工具呼叫：${mcpTotal} 次（活躍來源：${mcpUniqueActors} 個）
+• 免費試用呼叫：${mcpTrialCalls} 次 / 個人 Token：${mcpPersonalCalls} 次
+• find_parking：${countTool('find_parking')} 次
+• check_parking_lot：${countTool('check_parking_lot')} 次
+• find_bikeshare：${countTool('find_bikeshare')} 次
+• query_traffic：${countTool('query_traffic')} 次
+• query_freeway：${countTool('query_freeway')} 次
 
-📱 平台分佈：
-• Telegram：${telegramQueries} 次 / ${telegramUsers.size} 人
-• LINE：${lineQueries} 次 / ${lineUsers.size} 人
+🛡️ 配額與快取狀態：
+• 昨日匿名試用實打 TDX：${trialUpstreamHits}/80 次（${trialIpCount} 個來源 IP）
+• 已綁定個人 Token：${totalBoundTokens || 0} 組
+• 目前有效快取：${activeCacheCount || 0} 筆
 
-🔑 查詢來源：
-• 試用模式：${trialQueries} 次
-• API Key：${apiKeyQueries} 次
-
-👥 累計用戶：
-• 已設定 API Key：${totalUsers || 0} 人
-• 試用模式用戶：${totalTrialUsers || 0} 人
-
-🏥 系統狀態：
-${webhookStatus}
+🏥 系統健康檢查：
+${mcpHealthLine}
+${webhookStatus}（Bot 預計 2027/02/27 下線）
 ━━━━━━━━━━━━━━━━
     `.trim();
 
