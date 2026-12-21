@@ -791,6 +791,8 @@ async function handleParkingQuery(
       const usage = await getTrialUsage(userId, supabase);
       message += `\n\n💡 今日已試用 ${usage.usage_count}/${TdxApiClient.TRIAL_DAILY_LIMIT} 次\n請申請 TDX API Key 並使用 /setup 設定`;
     }
+
+    message += `\n\n📢 *服務轉型通知*：泊車小弟正升級為 AI Agent MCP 服務，本 Bot 預計於 *2027/02/27* 下線。\n👉 歡迎搶先體驗：https://mcp.ixo.app/traffic`;
     
     await sendMessage(chatId, message, botToken, { parse_mode: 'Markdown' });
     
@@ -1027,6 +1029,9 @@ function getWelcomeMessage(): string {
   return `
 🚗 歡迎使用泊車小弟！
 
+📢 服務轉型通知：泊車小弟正全面升級為 AI Agent MCP 服務（支援 Muse / Claude / Cursor / Gemini），本 Telegram Bot 預計於 2027/02/27 下線。
+👉 前往體驗與綁定：https://mcp.ixo.app/traffic
+
 ✅ 功能：
 • /parking - 查詢附近停車位（支援小客車/機車）
 • /traffic - 查詢附近路況
@@ -1066,6 +1071,8 @@ function getHelpMessage(): string {
 /reset - 重置設定
 
 💡 試用：每天可免費查詢 5 次，設定個人 API Key 後無限制
+
+📢 服務轉型通知：本 Bot 預計於 2027/02/27 下線並全面轉型為 AI Agent MCP 服務：https://mcp.ixo.app/traffic
 
 有問題請洽 https://ixo.app
   `.trim();

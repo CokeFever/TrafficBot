@@ -1,0 +1,283 @@
+// Auth & Anonymous Trial Quota Management for TrafficBot MCP v2.
+// Supports:
+//  1. Personal Bearer Token (issued via https://mcp.ixo.app/traffic using user's own TDX key) -> Unlimited
+//  2. Legacy OAuth Token (mcp_oauth_tokens) -> Unlimited
+//  3. Anonymous Free Trial (shared TDX_MCP_API_KEY) -> Rate-limited per IP & globally
+
+import { getCachedTdxToken, getSharedSupabase, sha256Hex } from '../_shared/tdx-cache.ts';
+import { validateToken } from './oauth.ts';
+
+export const TRIAL_BURST_PER_MIN = 3;
+export const TRIAL_DAILY_PER_IP = 8;
+export const TRIAL_GLOBAL_DAILY_CAP = 80;
+export const TRAFFIC_PORTAL_URL = 'https://mcp.ixo.app/traffic';
+
+export interface McpAuthContext {
+  mode: 'personal' | 'trial';
+  tdxApiKey: string;
+  ipHash?: string;
+  tokenLabel?: string;
+}
+
+function getClientIp(req: Request): string {
+  const cfIp = req.headers.get('cf-connecting-ip');
+  if (cfIp) return cfIp.trim();
+  const xff = req.headers.get('x-forwarded-for');
+  if (xff) return xff.split(',')[0].trim();
+  return 'unknown-ip';
+}
+
+function getSharedTrialKey(): string {
+  return Deno.env.get('TDX_MCP_API_KEY') || Deno.env.get('TDX_TRIAL_API_KEY') || '';
+}
+
+function randomHex(bytes = 24): string {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Resolve auth context from incoming HTTP request.
+ * Never throws or blocks anonymous users — falls back to trial mode.
+ */
+export async function resolveMcpAuth(req: Request): Promise<McpAuthContext> {
+  const authHeader = req.headers.get('Authorization') || req.headers.get('authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (bearer) {
+    const supabase = getSharedSupabase();
+    // 1. Check new self-service personal tokens (ixo_traffic_...)
+    if (supabase && bearer.startsWith('ixo_traffic_')) {
+      try {
+        const { data } = await supabase
+          .from('mcp_api_tokens')
+          .select('tdx_api_key, label, total_requests, revoked')
+          .eq('token', bearer)
+          .eq('revoked', false)
+          .maybeSingle();
+
+        if (data?.tdx_api_key) {
+          // Best-effort usage tracking
+          supabase
+            .from('mcp_api_tokens')
+            .update({
+              last_used_at: new Date().toISOString(),
+              total_requests: (data.total_requests || 0) + 1,
+            })
+            .eq('token', bearer)
+            .then(() => {});
+
+          return {
+            mode: 'personal',
+            tdxApiKey: data.tdx_api_key,
+            tokenLabel: data.label || undefined,
+          };
+        }
+      } catch (err) {
+        console.warn('Error checking mcp_api_tokens:', err);
+      }
+    }
+
+    // 2. Fallback to legacy OAuth token if present
+    try {
+      const legacy = await validateToken(bearer);
+      if (legacy?.tdxApiKey) {
+        return {
+          mode: 'personal',
+          tdxApiKey: legacy.tdxApiKey,
+        };
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // 3. Anonymous free trial mode
+  const ip = getClientIp(req);
+  const ipHash = await sha256Hex(ip);
+  return {
+    mode: 'trial',
+    tdxApiKey: getSharedTrialKey(),
+    ipHash,
+  };
+}
+
+/**
+ * Check & consume trial quota for anonymous users.
+ */
+export async function checkAndConsumeTrialQuota(ipHash: string): Promise<{
+  allowed: boolean;
+  reason?: 'burst_limit' | 'daily_limit' | 'global_limit';
+  message?: string;
+  remainingDaily?: number;
+}> {
+  const supabase = getSharedSupabase();
+  if (!supabase) {
+    return { allowed: true, remainingDaily: TRIAL_DAILY_PER_IP };
+  }
+
+  const now = new Date();
+  const taipeiDate = new Date(now.getTime() + 8 * 3600 * 1000).toISOString().split('T')[0];
+  const currentMinute = new Date(Math.floor(now.getTime() / 60_000) * 60_000).toISOString();
+
+  try {
+    // 1. Check global anonymous daily cap
+    const { data: globalRows } = await supabase
+      .from('mcp_trial_usage')
+      .select('daily_count')
+      .eq('usage_date', taipeiDate);
+
+    if (Array.isArray(globalRows)) {
+      const globalTotal = globalRows.reduce((sum, r) => sum + (r.daily_count || 0), 0);
+      if (globalTotal >= TRIAL_GLOBAL_DAILY_CAP) {
+        return {
+          allowed: false,
+          reason: 'global_limit',
+          message:
+            `全站免費試用總額度今日已達上限（${TRIAL_GLOBAL_DAILY_CAP} 次）。` +
+            `請前往 ${TRAFFIC_PORTAL_URL} 綁定您自己的免費 TDX API Key 即可無限使用！`,
+        };
+      }
+    }
+
+    // 2. Check per-IP usage row
+    const { data: row } = await supabase
+      .from('mcp_trial_usage')
+      .select('daily_count, minute_window, minute_count')
+      .eq('ip_hash', ipHash)
+      .eq('usage_date', taipeiDate)
+      .maybeSingle();
+
+    const prevDaily = row?.daily_count || 0;
+    const sameMinute =
+      row?.minute_window && new Date(row.minute_window).toISOString() === currentMinute;
+    const prevMinute = sameMinute ? row.minute_count || 0 : 0;
+
+    if (prevMinute >= TRIAL_BURST_PER_MIN) {
+      return {
+        allowed: false,
+        reason: 'burst_limit',
+        message:
+          `免費試用請求過於頻繁（每分鐘上限 ${TRIAL_BURST_PER_MIN} 次）。` +
+          `請稍候 1 分鐘再試，或前往 ${TRAFFIC_PORTAL_URL} 綁定自己的 TDX Key 解除限制。`,
+      };
+    }
+
+    if (prevDaily >= TRIAL_DAILY_PER_IP) {
+      return {
+        allowed: false,
+        reason: 'daily_limit',
+        message:
+          `此 IP 今日免費試用額度已達上限（每日 ${TRIAL_DAILY_PER_IP} 次）。` +
+          `請前往 ${TRAFFIC_PORTAL_URL} 貼上您的免費 TDX API Key，即可取得專屬 Token 無限查詢！`,
+      };
+    }
+
+    const newDaily = prevDaily + 1;
+    const newMinute = prevMinute + 1;
+
+    await supabase.from('mcp_trial_usage').upsert({
+      ip_hash: ipHash,
+      usage_date: taipeiDate,
+      daily_count: newDaily,
+      minute_window: currentMinute,
+      minute_count: newMinute,
+      updated_at: now.toISOString(),
+    });
+
+    return {
+      allowed: true,
+      remainingDaily: Math.max(0, TRIAL_DAILY_PER_IP - newDaily),
+    };
+  } catch (err) {
+    // Graceful fallback if migration 013 hasn't been applied yet
+    console.warn('Trial quota check skipped due to DB error:', err);
+    return { allowed: true, remainingDaily: TRIAL_DAILY_PER_IP };
+  }
+}
+
+/**
+ * Self-service endpoint: validate user's TDX Client ID & Secret and issue a personal Bearer token.
+ */
+export async function handleBindTdxKey(req: Request): Promise<Response> {
+  const corsHeaders = {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
+
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeaders });
+  }
+
+  try {
+    const body = await req.json();
+    const clientId = String(body?.client_id || '').trim();
+    const clientSecret = String(body?.client_secret || '').trim();
+    const label = body?.label ? String(body.label).trim().slice(0, 60) : 'Personal MCP Token';
+
+    if (!clientId || !clientSecret) {
+      return new Response(
+        JSON.stringify({ ok: false, error: '請填寫完整的 TDX Client ID 與 Client Secret' }),
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    const tdxApiKey = `${clientId}:${clientSecret}`;
+
+    // Verify credentials against real TDX OAuth endpoint
+    try {
+      await getCachedTdxToken(tdxApiKey);
+    } catch (err) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: 'TDX 金鑰驗證失敗，請確認 Client ID 與 Client Secret 是否正確',
+          detail: err instanceof Error ? err.message : String(err),
+        }),
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    const supabase = getSharedSupabase();
+    if (!supabase) {
+      return new Response(
+        JSON.stringify({ ok: false, error: 'Server database unavailable' }),
+        { status: 500, headers: corsHeaders }
+      );
+    }
+
+    const token = `ixo_traffic_${randomHex(24)}`;
+    const { error } = await supabase.from('mcp_api_tokens').insert({
+      token,
+      tdx_client_id: clientId,
+      tdx_api_key: tdxApiKey,
+      label,
+    });
+
+    if (error) {
+      console.error('Failed to save mcp_api_tokens:', error);
+      return new Response(
+        JSON.stringify({ ok: false, error: '無法儲存 Token，請稍後再試' }),
+        { status: 500, headers: corsHeaders }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        token,
+        mcp_url: 'https://mcp.ixo.app/traffic/mcp',
+        auth_header: `Bearer ${token}`,
+      }),
+      { status: 201, headers: corsHeaders }
+    );
+  } catch (err) {
+    return new Response(
+      JSON.stringify({ ok: false, error: 'Invalid JSON body' }),
+      { status: 400, headers: corsHeaders }
+    );
+  }
+}

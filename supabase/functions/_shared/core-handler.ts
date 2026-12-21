@@ -67,6 +67,8 @@ export async function handleParkingQueryCore(
       message += `\n\n💡 今日已試用 ${usage.usage_count}/${TdxApiClient.TRIAL_DAILY_LIMIT} 次\n請申請 TDX API Key 並使用設定功能`;
     }
 
+    message += `\n\n📢 服務轉型通知：本 Bot 預計於 2027/02/27 下線並轉型為 AI Agent MCP 服務，歡迎搶先體驗：https://mcp.ixo.app/traffic`;
+
     await sender.sendText(message, { parseMode: 'Markdown' });
     
     // Save results for pagination (user can type "更多" to see next page)

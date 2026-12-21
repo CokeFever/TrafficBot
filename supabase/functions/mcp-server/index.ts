@@ -21,9 +21,9 @@ import {
   handleAuthorizeComplete,
   handleToken,
   handleRegister,
-  validateToken,
   getServerBaseUrl,
 } from './oauth.ts';
+import { resolveMcpAuth, handleBindTdxKey } from './auth-trial.ts';
 
 // ---------------------------------------------------------------------------
 // MCP server setup
@@ -44,17 +44,13 @@ const mcp = new McpServer({
   },
 });
 
-// Auth middleware: resolve Bearer token → per-user TDX key into ctx.state
+// Auth middleware: resolve personal Bearer token or anonymous trial context
 // deno-lint-ignore no-explicit-any
 mcp.use(async (ctx: any, next: any) => {
-  const authHeader = ctx.request?.headers?.get?.('Authorization') || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-  if (token) {
-    const auth = await validateToken(token);
-    if (auth) {
-      ctx.state.tdxApiKey = auth.tdxApiKey;
-      ctx.state.telegramUserId = auth.telegramUserId;
-    }
+  if (ctx.request) {
+    const auth = await resolveMcpAuth(ctx.request);
+    ctx.state.mcpAuth = auth;
+    ctx.state.tdxApiKey = auth.tdxApiKey;
   }
   await next();
 });
@@ -80,7 +76,10 @@ const mcpHttpHandler = transport.bind(mcp);
 const mcpApp = new Hono();
 
 // Health check
-mcpApp.get('/', (c) => c.json({ status: 'ok', service: 'trafficbot-mcp', version: '1.0.0' }));
+mcpApp.get('/', (c) => c.json({ status: 'ok', service: 'trafficbot-mcp', version: '2.0.0' }));
+
+// Self-service TDX key binding -> issues personal Bearer token
+mcpApp.all('/api/bind-tdx', (c) => handleBindTdxKey(c.req.raw));
 
 // OAuth discovery metadata
 mcpApp.get('/.well-known/oauth-protected-resource', (c) => {
@@ -138,24 +137,21 @@ mcpApp.all('/mcp', async (c) => {
 
   if (c.req.method === 'POST') {
     const authHeader = c.req.header('Authorization') || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-    const auth = token ? await validateToken(token) : null;
-    if (!auth) {
-      console.log(`[mcp] POST /mcp 401 (token present=${token ? 'yes' : 'no'})`);
-      return new Response(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32001, message: 'Unauthorized: valid access token required' },
-        }),
-        {
-          status: 401,
-          headers: {
-            'Content-Type': 'application/json',
-            'WWW-Authenticate': `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
-          },
-        }
-      );
+    if (authHeader.startsWith('Bearer ')) {
+      const auth = await resolveMcpAuth(c.req.raw);
+      if (auth.mode !== 'personal') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32001,
+              message: 'Invalid or revoked Bearer token. Visit https://mcp.ixo.app/traffic to bind your TDX key or omit Authorization for free trial.',
+            },
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
     }
   }
 

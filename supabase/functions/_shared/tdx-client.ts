@@ -1,7 +1,17 @@
 // TDX API Client for Deno runtime
 // Based on lessons learned from previous implementation
 
-import { extractGooglePreviewUrl, fetchGooglePreviewData, searchPoi } from './geocoding.ts';
+import {
+  extractGooglePreviewUrl,
+  fetchGooglePreviewData,
+  isMapsUrl,
+  parseMapsUrlDirect,
+  resolveMapsUrlWithRedirect,
+  searchPoi,
+} from './geocoding.ts';
+import { getCachedTdxToken, withTdxCache } from './tdx-cache.ts';
+
+export { isMapsUrl };
 
 // Deno global type declaration for TypeScript
 declare const Deno: {
@@ -101,39 +111,15 @@ export class TdxApiClient {
   }
 
   private async getAccessToken(): Promise<string> {
-    // Check cache
     if (this.tokenCache && this.tokenCache.expiresAt > Date.now()) {
       return this.tokenCache.token;
     }
-
-    // Get new token
-    const [clientId, clientSecret] = this.apiKey.split(':');
-    const tokenUrl =
-      'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
-
-    const response = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: clientId,
-        client_secret: clientSecret,
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Failed to get access token: ${response.statusText}`);
-    }
-
-    const data: TdxTokenResponse = await response.json();
-
-    // Cache token (expire 5 minutes before actual expiry)
+    const token = await getCachedTdxToken(this.apiKey);
     this.tokenCache = {
-      token: data.access_token,
-      expiresAt: Date.now() + (data.expires_in - 300) * 1000,
+      token,
+      expiresAt: Date.now() + 3600 * 1000,
     };
-
-    return data.access_token;
+    return token;
   }
 
   async queryNearbyParking(
@@ -143,51 +129,55 @@ export class TdxApiClient {
     vehicleType?: 'car' | 'motorcycle'
   ): Promise<ParkingInfo[]> {
     try {
-      const token = await this.getAccessToken();
       const city = this.getCityFromCoordinates(latitude, longitude);
 
       if (!city) {
         throw new Error('Location is outside supported cities');
       }
 
-      // Step 1: Get nearby parking lots (static data - OffStreet)
-      let nearbyLots = await this.getNearbyParkingLots(latitude, longitude, radius, token);
+      const cacheKey = `parking:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${radius}:${vehicleType || 'all'}`;
+      const { data } = await withTdxCache(cacheKey, 60, async () => {
+        const token = await this.getAccessToken();
 
-      // Step 2: Get availability data
-      let offStreetResults: ParkingInfo[];
-      
-      if (nearbyLots.length > 0) {
-        // Normal flow: NearBy found lots, get their availability
-        const carParkIds = nearbyLots.map(lot => lot.CarParkID).filter(Boolean);
-        const availability = await this.getParkingAvailability(city, token, carParkIds);
-        offStreetResults = this.mergeParkingData(nearbyLots, availability, latitude, longitude);
-      } else {
-        // Fallback: NearBy returned empty (e.g., Taipei)
-        // Use full city ParkingAvailability + reverse geocode for positions
-        console.log(`NearBy returned 0 for ${city}, using fallback strategy`);
-        offStreetResults = await this.fallbackParkingQuery(latitude, longitude, radius, city, token);
-      }
-      
-      // For motorcycle queries, filter OffStreet to only show those with motorcycle spaces
-      if (vehicleType === 'motorcycle') {
-        offStreetResults = offStreetResults.filter(f => 
-          f.heavyMotorcycleSpaces && f.heavyMotorcycleSpaces > 0
-        );
-      }
+        // Step 1: Get nearby parking lots (static data - OffStreet)
+        const nearbyLots = await this.getNearbyParkingLots(latitude, longitude, radius, token);
 
-      // Step 3: Get OnStreet (路邊停車) data
-      let onStreetResults: ParkingInfo[] = [];
-      try {
-        onStreetResults = await this.queryOnStreetParking(latitude, longitude, radius, city, token, vehicleType);
-      } catch (error) {
-        console.warn('OnStreet parking query failed, using OffStreet only:', error);
-      }
+        // Step 2: Get availability data
+        let offStreetResults: ParkingInfo[];
 
-      // Combine and sort by distance
-      const merged = [...offStreetResults, ...onStreetResults];
-      merged.sort((a, b) => a.distance - b.distance);
+        if (nearbyLots.length > 0) {
+          // Normal flow: NearBy found lots, get their availability
+          const carParkIds = nearbyLots.map(lot => lot.CarParkID).filter(Boolean);
+          const availability = await this.getParkingAvailability(city, token, carParkIds);
+          offStreetResults = this.mergeParkingData(nearbyLots, availability, latitude, longitude);
+        } else {
+          // Fallback: NearBy returned empty (e.g., Taipei)
+          console.log(`NearBy returned 0 for ${city}, using fallback strategy`);
+          offStreetResults = await this.fallbackParkingQuery(latitude, longitude, radius, city, token);
+        }
 
-      return merged;
+        // For motorcycle queries, filter OffStreet to only show those with motorcycle spaces
+        if (vehicleType === 'motorcycle') {
+          offStreetResults = offStreetResults.filter(f =>
+            f.heavyMotorcycleSpaces && f.heavyMotorcycleSpaces > 0
+          );
+        }
+
+        // Step 3: Get OnStreet (路邊停車) data
+        let onStreetResults: ParkingInfo[] = [];
+        try {
+          onStreetResults = await this.queryOnStreetParking(latitude, longitude, radius, city, token, vehicleType);
+        } catch (error) {
+          console.warn('OnStreet parking query failed, using OffStreet only:', error);
+        }
+
+        // Combine and sort by distance
+        const merged = [...offStreetResults, ...onStreetResults];
+        merged.sort((a, b) => a.distance - b.distance);
+        return merged;
+      });
+
+      return data;
     } catch (error) {
       console.error('Error querying parking:', error);
       throw error;
@@ -1596,11 +1586,300 @@ export class TdxApiClient {
     if (speed >= thresholds.slow) return 'slow';
     return 'congested';
   }
-}
 
-/**
- * Check if text contains a supported map or navigation URL
- */
-export function isMapsUrl(text: string): boolean {
-  return /maps\.app\.goo\.gl|google\.com\/maps|maps\.google\.com|goo\.gl\/maps|g\.co\/maps|maps\.apple\.com/.test(text);
+  /**
+   * Find nearby YouBike / public bikeshare stations with live availability.
+   */
+  async findBikeshare(
+    latitude: number,
+    longitude: number,
+    radius = 800
+  ): Promise<
+    Array<{
+      station_uid: string;
+      station_id: string;
+      name: string;
+      address: string;
+      distance_m: number;
+      available_rent_bikes: number;
+      available_return_bikes: number;
+      general_bikes?: number;
+      electric_bikes?: number;
+      total_capacity?: number;
+      service_status: string;
+      update_time?: string;
+      latitude: number;
+      longitude: number;
+    }>
+  > {
+    const token = await this.getAccessToken();
+    const cacheKey = `bike:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${radius}`;
+
+    const { data } = await withTdxCache(cacheKey, 60, async () => {
+      const spatial = `nearby(${latitude},${longitude},${radius})`;
+      const [stationRes, availRes] = await Promise.all([
+        fetch(
+          `https://tdx.transportdata.tw/api/advanced/v2/Bike/Station/NearBy?$spatialFilter=${spatial}&$format=JSON`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        ),
+        fetch(
+          `https://tdx.transportdata.tw/api/advanced/v2/Bike/Availability/NearBy?$spatialFilter=${spatial}&$format=JSON`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        ),
+      ]);
+
+      const stations: any[] = stationRes.ok ? await stationRes.json() : [];
+      const avails: any[] = availRes.ok ? await availRes.json() : [];
+      const availMap = new Map<string, any>();
+      for (const a of Array.isArray(avails) ? avails : []) {
+        if (a.StationUID) availMap.set(a.StationUID, a);
+      }
+
+      const merged = (Array.isArray(stations) ? stations : [])
+        .map((st: any) => {
+          const pos = st.StationPosition;
+          if (!pos?.PositionLat || !pos?.PositionLon) return null;
+          const avail = availMap.get(st.StationUID);
+          const dist = Math.round(
+            this.calculateDistance(latitude, longitude, pos.PositionLat, pos.PositionLon)
+          );
+          const statusMap: Record<number, string> = {
+            0: 'stopped',
+            1: 'normal',
+            2: 'suspended',
+          };
+          return {
+            station_uid: st.StationUID,
+            station_id: st.StationID,
+            name: st.StationName?.Zh_tw || st.StationName?.En || st.StationID,
+            address: st.StationAddress?.Zh_tw || st.StationAddress?.En || '',
+            distance_m: dist,
+            available_rent_bikes: avail?.AvailableRentBikes ?? -1,
+            available_return_bikes: avail?.AvailableReturnBikes ?? -1,
+            general_bikes: avail?.AvailableRentBikesDetail?.GeneralBikes,
+            electric_bikes: avail?.AvailableRentBikesDetail?.ElectricBikes,
+            total_capacity: st.BikesCapacity,
+            service_status: statusMap[avail?.ServiceStatus ?? 1] || 'normal',
+            update_time: avail?.UpdateTime || avail?.SrcUpdateTime,
+            latitude: pos.PositionLat,
+            longitude: pos.PositionLon,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .sort((a, b) => a.distance_m - b.distance_m);
+
+      return merged;
+    });
+
+    return data;
+  }
+
+  /**
+   * Check specific parking lot(s) by name keyword or CarParkID in a city (defaults to Taipei if omitted).
+   */
+  async checkParkingLot(
+    query: string,
+    city = 'Taipei'
+  ): Promise<ParkingInfo[]> {
+    const token = await this.getAccessToken();
+    const trimmed = query.trim().toLowerCase();
+
+    // Cache city-wide availability for 60s to protect quota
+    const availList = (
+      await withTdxCache(`avail:${city}`, 60, () => this.getParkingAvailability(city, token))
+    ).data;
+
+    // Also fetch city static CarPark list (cached 24h) for richer metadata (address, fare, description, coordinates)
+    const staticLots = (
+      await withTdxCache(`carparks:${city}`, 86400, async () => {
+        const res = await fetch(
+          `https://tdx.transportdata.tw/api/basic/v1/Parking/OffStreet/CarPark/City/${city}?$format=JSON`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return [] as any[];
+        const json = await res.json();
+        return Array.isArray(json) ? json : json.CarParks || [];
+      })
+    ).data;
+
+    const staticMap = new Map<string, any>();
+    for (const lot of staticLots) {
+      if (lot.CarParkID) staticMap.set(lot.CarParkID, lot);
+    }
+
+    const matches = availList.filter((a) => {
+      const name = (a.CarParkName?.Zh_tw || '').toLowerCase();
+      const id = (a.CarParkID || '').toLowerCase();
+      const st = staticMap.get(a.CarParkID);
+      const addr = (a.Address || st?.Address || '').toLowerCase();
+      return id === trimmed || name.includes(trimmed) || addr.includes(trimmed);
+    });
+
+    return matches.slice(0, 10).map((a) => {
+      const st = staticMap.get(a.CarParkID);
+      const pos = a.CarParkPosition || st?.CarParkPosition || st?.Position;
+      const fareDesc =
+        (typeof st?.FareDescription === 'string'
+          ? st.FareDescription
+          : st?.FareDescription?.Zh_tw) ||
+        a.FareDescription ||
+        '';
+      const fareInfo = this.parseFareInfo(fareDesc);
+      return {
+        id: a.CarParkID,
+        name: a.CarParkName?.Zh_tw || st?.CarParkName?.Zh_tw || a.CarParkID,
+        address: a.Address || st?.Address || '',
+        latitude: pos?.PositionLat || 0,
+        longitude: pos?.PositionLon || 0,
+        distance: 0,
+        totalSpaces: a.TotalSpaces ?? st?.TotalSpaces ?? 0,
+        availableSpaces: a.AvailableSpaces ?? -1,
+        fareInfo: fareDesc || '收費資訊未提供',
+        updateTime: a.UpdateTime || '',
+        parkingCategory: 'offstreet',
+        description: a.Description || st?.Description || '',
+        fareDescription: fareDesc,
+        serviceTime: a.ServiceTime || st?.ServiceTime || '',
+        hourlyRate: fareInfo.hourlyRate,
+        monthlyRate: fareInfo.monthlyRate,
+      };
+    });
+  }
+
+  /**
+   * Query Taiwan Freeway live traffic conditions & CMS/incident messages.
+   */
+  async queryFreewayTraffic(
+    freewayNameFilter?: string
+  ): Promise<{
+    congested_sections: Array<{
+      section_id: string;
+      section_name: string;
+      road_name: string;
+      direction: string;
+      travel_speed_kmh: number;
+      congestion_level: string;
+      travel_time_sec?: number;
+      update_time?: string;
+    }>;
+    cms_alerts: Array<{
+      cms_id: string;
+      road_name: string;
+      message: string;
+      message_type: number;
+    }>;
+    total_sections_checked: number;
+  }> {
+    const token = await this.getAccessToken();
+
+    // 1. Static Freeway Sections (cached 24h)
+    const sectionMap = (
+      await withTdxCache('freeway:sections', 86400, async () => {
+        const res = await fetch(
+          'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Section/Freeway?$format=JSON',
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return {} as Record<string, any>;
+        const json = await res.json();
+        const list = Array.isArray(json) ? json : json.Sections || [];
+        const map: Record<string, any> = {};
+        for (const s of list) {
+          if (s.SectionID) {
+            map[s.SectionID] = {
+              name: s.SectionName || s.SectionID,
+              road: s.RoadName || '',
+              direction: s.RoadDirection || '',
+            };
+          }
+        }
+        return map;
+      })
+    ).data;
+
+    // 2. Live Freeway Traffic (cached 60s)
+    const liveList = (
+      await withTdxCache('freeway:live', 60, async () => {
+        const res = await fetch(
+          'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/Freeway?$format=JSON',
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return [] as any[];
+        const json = await res.json();
+        return Array.isArray(json) ? json : json.LiveTraffics || [];
+      })
+    ).data;
+
+    // 3. Freeway CMS messages (cached 60s)
+    const cmsList = (
+      await withTdxCache('freeway:cms', 60, async () => {
+        const res = await fetch(
+          'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/CMS/Live/Freeway?$format=JSON',
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return [] as any[];
+        const json = await res.json();
+        return Array.isArray(json) ? json : json.CMSLives || [];
+      })
+    ).data;
+
+    const filterNorm = freewayNameFilter?.trim().toLowerCase() || '';
+
+    const sections = liveList
+      .map((item: any) => {
+        const meta = sectionMap[item.SectionID] || {};
+        const speed = Number(item.TravelSpeed ?? -1);
+        const levelNum = Number(item.CongestionLevel ?? 1);
+        const levelLabel =
+          levelNum >= 4
+            ? 'congested'
+            : levelNum === 3
+            ? 'slow'
+            : levelNum === 2
+            ? 'moderate'
+            : 'smooth';
+        return {
+          section_id: item.SectionID,
+          section_name: meta.name || item.SectionID,
+          road_name: meta.road || '',
+          direction: meta.direction || '',
+          travel_speed_kmh: speed,
+          congestion_level: levelLabel,
+          congestion_level_code: levelNum,
+          travel_time_sec: item.TravelTime,
+          update_time: item.DataCollectTime,
+        };
+      })
+      .filter((s: any) => {
+        if (!filterNorm) return true;
+        return (
+          s.road_name.toLowerCase().includes(filterNorm) ||
+          s.section_name.toLowerCase().includes(filterNorm)
+        );
+      });
+
+    // Prioritize congested/slow sections, or top 25 if filtered
+    const congested = sections
+      .filter((s: any) => (filterNorm ? true : s.congestion_level_code >= 3 || (s.travel_speed_kmh > 0 && s.travel_speed_kmh < 60)))
+      .sort((a: any, b: any) => a.travel_speed_kmh - b.travel_speed_kmh)
+      .slice(0, 25);
+
+    const cmsAlerts = cmsList
+      .flatMap((c: any) =>
+        (c.Messages || [])
+          .filter((m: any) => m.Text && (m.Type === 2 || m.Type === 3 || m.Type === 4 || filterNorm))
+          .map((m: any) => ({
+            cms_id: c.CMSID,
+            road_name: c.RoadName || '',
+            message: m.Text,
+            message_type: m.Type ?? 0,
+          }))
+      )
+      .slice(0, 15);
+
+    return {
+      congested_sections: congested,
+      cms_alerts: cmsAlerts,
+      total_sections_checked: sections.length,
+    };
+  }
 }

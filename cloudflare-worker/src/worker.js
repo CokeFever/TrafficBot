@@ -1,24 +1,18 @@
 /**
- * Cloudflare Worker: clean public front for the TrafficBot MCP server.
+ * Cloudflare Worker: Multi-Service MCP Gateway for mcp.ixo.app
  *
- * Why this exists
- * ---------------
- * Gemini (and other MCP OAuth clients) discover a server's OAuth metadata by
- * probing origin-root well-known paths per RFC 9728 / RFC 8414, e.g.
- *   https://mcp.ixo.app/.well-known/oauth-protected-resource/mcp
- *   https://mcp.ixo.app/.well-known/oauth-authorization-server
- * Supabase Edge Functions can only be served under /functions/v1/<name>/,
- * so those root paths are unreachable there. This Worker sits on mcp.ixo.app
- * and rewrites clean paths onto the Supabase function, so the whole OAuth
- * discovery + MCP flow works with a tidy public URL:
- *   MCP endpoint for Gemini:  https://mcp.ixo.app/mcp
- *
- * It is a thin, transparent proxy: it does NOT touch bodies, tokens, or auth.
- * All logic (OAuth, PKCE, Telegram binding, tools) stays in the function.
+ * Routes:
+ *   GET  /                     -> ixo.app MCP Hub index page
+ *   GET  /traffic              -> TrafficBot MCP Landing & TDX Key Binding Portal
+ *   ALL  /traffic/mcp          -> TrafficBot MCP StreamableHTTP endpoint
+ *   ALL  /traffic/api/*        -> TrafficBot MCP API (e.g. /traffic/api/bind-tdx)
+ *   ALL  /mcp                  -> Alias to TrafficBot MCP endpoint
+ *   ALL  /api/*                -> Alias to TrafficBot MCP API
+ *   GET  /authorize            -> Legacy OAuth same-window polling page
+ *   ALL  /.well-known/*        -> OAuth discovery passthrough
  */
 
-// Supabase function base (no trailing slash).
-const UPSTREAM = 'https://yqpigatgtxvytmkxumxu.supabase.co/functions/v1/mcp-server';
+const TRAFFIC_UPSTREAM = 'https://yqpigatgtxvytmkxumxu.supabase.co/functions/v1/mcp-server';
 
 export default {
   /**
@@ -28,48 +22,49 @@ export default {
     const url = new URL(request.url);
     let path = url.pathname;
 
-    // Same-window OAuth: intercept the authorize page and serve HTML here.
-    //
-    // Supabase Edge downgrades text/html responses to text/plain, so the
-    // interactive page cannot be served from the function. The Worker has no
-    // such restriction, so it renders the page: create a nonce upstream, then
-    // keep the user inside Gemini's OAuth popup, poll for the Telegram binding,
-    // and navigate the popup to the client's redirect_uri (with code + state)
-    // once ready — so Gemini's watcher sees the callback and calls /token.
+    // 1. MCP Hub Root
+    if (request.method === 'GET' && (path === '/' || path === '')) {
+      return new Response(renderHubHtml(), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' },
+      });
+    }
+
+    // 2. TrafficBot MCP Landing & Self-Service Binding Portal
+    if (request.method === 'GET' && (path === '/traffic' || path === '/traffic/')) {
+      return new Response(renderTrafficPortalHtml(), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      });
+    }
+
+    // 3. Namespace rewrite for /traffic/* -> TRAFFIC_UPSTREAM/*
+    if (path.startsWith('/traffic/')) {
+      path = path.slice('/traffic'.length);
+    }
+
+    // 4. Legacy same-window OAuth authorize page
     if (request.method === 'GET' && path === '/authorize') {
       return handleAuthorizePage(url);
     }
 
-    // RFC 9728 §3.1 / RFC 8414: clients append the resource path to the
-    // well-known URI. Normalize any of these to the function's flat
-    // well-known endpoints:
-    //   /.well-known/oauth-protected-resource            (root)
-    //   /.well-known/oauth-protected-resource/mcp         (path-based)
-    //   /.well-known/oauth-authorization-server           (root)
-    //   /.well-known/oauth-authorization-server/mcp       (path-based)
+    // 5. OAuth well-known normalization
     if (path.startsWith('/.well-known/oauth-protected-resource')) {
       path = '/.well-known/oauth-protected-resource';
     } else if (path.startsWith('/.well-known/oauth-authorization-server')) {
       path = '/.well-known/oauth-authorization-server';
     }
 
-    // Build upstream URL: UPSTREAM + path + original query string.
-    const upstreamUrl = UPSTREAM + path + url.search;
-
-    // Clone the request onto the upstream URL, preserving method/headers/body.
+    // 6. Proxy to Supabase Edge Function
+    const upstreamUrl = TRAFFIC_UPSTREAM + path + url.search;
     const upstreamReq = new Request(upstreamUrl, {
       method: request.method,
       headers: request.headers,
-      body:
-        request.method === 'GET' || request.method === 'HEAD'
-          ? undefined
-          : request.body,
-      redirect: 'manual', // pass 302s (e.g. /authorize -> Telegram) straight through
+      body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
+      redirect: 'manual',
     });
 
     const resp = await fetch(upstreamReq);
-
-    // Return the upstream response as-is (status, headers, body).
     return new Response(resp.body, {
       status: resp.status,
       statusText: resp.statusText,
@@ -78,160 +73,259 @@ export default {
   },
 };
 
-/**
- * Serve the same-window OAuth authorize page.
- *
- * Steps:
- *  1. Forward the OAuth query params to the function's /authorize/create,
- *     which validates them, stores the PKCE challenge + redirect_uri, and
- *     returns a nonce + Telegram deep link.
- *  2. Render an HTML page (in Gemini's popup) that opens Telegram in a new
- *     tab and polls /authorize/poll?nonce=... every 2s.
- *  3. When polling returns { status: "ready", redirect }, the page sets
- *     window.location = redirect, completing the OAuth callback in the same
- *     window Gemini is watching.
- *
- * @param {URL} url
- */
-async function handleAuthorizePage(url) {
-  const createUrl = UPSTREAM + '/authorize/create' + url.search;
-  let data;
-  try {
-    const resp = await fetch(createUrl, { method: 'GET' });
-    data = await resp.json();
-    if (!resp.ok || !data.nonce) {
-      return errorPage(data && data.error_description ? data.error_description : 'Authorization request was invalid.');
-    }
-  } catch (_e) {
-    return errorPage('Could not reach the authorization server. Please try again.');
-  }
-
-  const html = authorizePageHtml(data.nonce, data.telegram_url);
-  return new Response(html, {
-    status: 200,
-    headers: {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-    },
-  });
-}
-
-/**
- * @param {string} nonce
- * @param {string} telegramUrl
- */
-function authorizePageHtml(nonce, telegramUrl) {
-  // nonce + telegramUrl are server-generated (hex nonce, fixed t.me URL),
-  // so JSON.stringify is sufficient to embed them safely.
-  const nonceJson = JSON.stringify(nonce);
-  const tgJson = JSON.stringify(telegramUrl);
+function renderHubHtml() {
   return `<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>連結 TrafficBot</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ixo.app MCP Hub</title>
 <style>
-  :root { color-scheme: light dark; }
-  body {
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
-    background: #0f172a; color: #e2e8f0;
-  }
-  .card {
-    max-width: 420px; width: calc(100% - 48px); padding: 32px; border-radius: 16px;
-    background: #1e293b; box-shadow: 0 10px 40px rgba(0,0,0,0.4); text-align: center;
-  }
-  h1 { font-size: 20px; margin: 0 0 8px; }
-  p { font-size: 14px; line-height: 1.6; color: #94a3b8; margin: 8px 0; }
-  .btn {
-    display: inline-block; margin: 20px 0 8px; padding: 12px 24px; border-radius: 10px;
-    background: #229ED9; color: #fff; text-decoration: none; font-weight: 600; font-size: 15px;
-  }
-  .btn:active { opacity: 0.85; }
-  .status { margin-top: 20px; font-size: 13px; color: #64748b; min-height: 20px; }
-  .spinner {
-    display: inline-block; width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px;
-    border: 2px solid #475569; border-top-color: #229ED9; border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .error { color: #f87171; }
-  .ok { color: #4ade80; }
+  :root { --bg:#0b0f17; --card:#131a26; --border:#232e42; --text:#eef2f7; --muted:#94a3b8; --accent:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .wrap { max-width:680px; width:100%; }
+  h1 { font-size:28px; margin:0 0 8px; letter-spacing:-0.02em; }
+  p.sub { color:var(--muted); margin:0 0 28px; font-size:15px; line-height:1.6; }
+  .grid { display:grid; gap:16px; }
+  .card { display:block; text-decoration:none; color:inherit; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px 22px; transition:border-color .15s, transform .15s; }
+  .card:hover { border-color:var(--accent); transform:translateY(-2px); }
+  .card.disabled { opacity:.55; pointer-events:none; }
+  .badge { display:inline-block; font-size:11px; font-weight:600; padding:3px 9px; border-radius:999px; background:rgba(56,189,248,.14); color:var(--accent); margin-bottom:10px; }
+  .badge.soon { background:rgba(148,163,184,.14); color:var(--muted); }
+  .card h2 { margin:0 0 6px; font-size:18px; }
+  .card p { margin:0; color:var(--muted); font-size:14px; line-height:1.5; }
+  footer { margin-top:28px; text-align:center; font-size:12px; color:var(--muted); }
+  footer a { color:var(--accent); text-decoration:none; }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1>連結 TrafficBot 到 Gemini</h1>
-    <p>點擊下方按鈕，在 Telegram 完成身分綁定。<br/>綁定後請回到此頁面，會自動完成連結。</p>
-    <a class="btn" id="tgBtn" href=${tgJson} target="_blank" rel="noopener">在 Telegram 綁定</a>
-    <div class="status" id="status">
-      <span class="spinner"></span>等待在 Telegram 完成綁定…
+<div class="wrap">
+  <h1>ixo.app MCP Gateway</h1>
+  <p class="sub">專為 AI Agent（Muse、Claude、Cursor、Gemini）打造的 Model Context Protocol 服務入口。</p>
+  <div class="grid">
+    <a class="card" href="/traffic">
+      <span class="badge">LIVE · MCP v2</span>
+      <h2>🚗 TrafficBot 台灣停車與交通 MCP</h2>
+      <p>即時路外/路邊車位、充電樁、限高費率、YouBike 2.0、市區與國道即時路況。支援免註冊試用與 TDX 金鑰綁定。</p>
+    </a>
+    <div class="card disabled">
+      <span class="badge soon">COMING SOON</span>
+      <h2>🪪 SecBizCard MCP</h2>
+      <p>保留給 SecBizCard 服務擴充使用。</p>
     </div>
   </div>
+  <footer>Powered by <a href="https://ixo.app">ixo.app</a> · Cloudflare Workers + Supabase Edge</footer>
+</div>
+</body>
+</html>`;
+}
+
+function renderTrafficPortalHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrafficBot MCP — 台灣即時停車與交通 AI 服務</title>
+<style>
+  :root { --bg:#0b0f17; --card:#131a26; --card2:#0f1520; --border:#232e42; --text:#eef2f7; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.6; padding:32px 18px 64px; }
+  .wrap { max-width:820px; margin:0 auto; }
+  .nav { font-size:13px; color:var(--muted); margin-bottom:20px; }
+  .nav a { color:var(--accent); text-decoration:none; }
+  h1 { font-size:30px; margin:0 0 10px; letter-spacing:-0.02em; }
+  .lead { color:var(--muted); font-size:16px; margin:0 0 28px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:22px 24px; margin-bottom:20px; }
+  h2 { font-size:18px; margin:0 0 12px; }
+  .endpoint-box { display:flex; gap:10px; align-items:center; background:var(--card2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13.5px; overflow-x:auto; }
+  .endpoint-box code { flex:1; color:var(--accent); }
+  button.btn { background:var(--accent); color:#07121e; border:none; border-radius:8px; padding:8px 14px; font-weight:600; font-size:13px; cursor:pointer; white-space:nowrap; }
+  button.btn:hover { opacity:.9; }
+  button.btn:disabled { opacity:.5; cursor:not-allowed; }
+  .tools { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px; margin-top:12px; }
+  .tool { background:var(--card2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; }
+  .tool strong { color:var(--accent); font-family:ui-monospace,monospace; font-size:13px; }
+  .tool p { margin:6px 0 0; font-size:13px; color:var(--muted); }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }
+  input { width:100%; background:var(--card2); border:1px solid var(--border); border-radius:8px; padding:10px 12px; color:var(--text); font-size:14px; }
+  input:focus { outline:none; border-color:var(--accent); }
+  .msg { margin-top:14px; padding:12px 14px; border-radius:10px; font-size:13.5px; display:none; }
+  .msg.ok { display:block; background:rgba(34,197,94,.12); border:1px solid rgba(34,197,94,.35); color:#bbf7d0; }
+  .msg.err { display:block; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.35); color:#fecaca; }
+  pre { background:var(--card2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; overflow-x:auto; font-size:12.5px; color:#cbd5e1; }
+  .note { font-size:13px; color:var(--muted); margin-top:8px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="nav"><a href="/">← ixo.app MCP Hub</a></div>
+  <h1>🚗 TrafficBot MCP</h1>
+  <p class="lead">專為 AI Agent（Muse、Claude、Cursor、Gemini）設計的台灣即時停車與交通情報服務。資料來源為交通部 TDX 官方平台，支援 Google / Apple Maps 分享短網址與地標解析。</p>
+
+  <div class="card">
+    <h2>1. 免註冊直接試用（Zero-Auth Trial）</h2>
+    <p style="margin:0 0 12px; font-size:14px; color:var(--muted);">在您的 AI Agent 中加入下方 Streamable HTTP MCP 端點即可立即開始查詢（免登入，單一 IP 每日提供 <strong>8 次</strong>免費試用額度）：</p>
+    <div class="endpoint-box">
+      <code id="mcpUrl">https://mcp.ixo.app/traffic/mcp</code>
+      <button class="btn" onclick="copyText('https://mcp.ixo.app/traffic/mcp', this)">複製 URL</button>
+    </div>
+    <p class="note">支援任意地點名稱（如「台北體育館」）、座標 <code>lat,lon</code>、Google Maps 短網址 (<code>maps.app.goo.gl</code>) 與 Apple Maps 連結，預設搜尋方圓 1 公里。</p>
+  </div>
+
+  <div class="card">
+    <h2>2. 提供的 AI Agent 工具（Tools）</h2>
+    <div class="tools">
+      <div class="tool"><strong>find_parking</strong><p>即時路外/路邊空位、充電樁、限高、費率、更新時間與多條件排序。</p></div>
+      <div class="tool"><strong>check_parking_lot</strong><p>依場站名稱或 ID 精準查詢單一停車場即時餘位。</p></div>
+      <div class="tool"><strong>find_bikeshare</strong><p>YouBike 2.0 即時可借車輛（含電輔車）與空柱數，方便停遠轉乘。</p></div>
+      <div class="tool"><strong>query_traffic</strong><p>市區道路 VD 車速、壅塞狀態與 CMS 資訊看板訊息。</p></div>
+      <div class="tool"><strong>query_freeway</strong><p>國道 1/3/5 號即時車速、壅塞路段與高公局事件公告。</p></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. 綁定自己的 TDX Key（解鎖無限使用）</h2>
+    <p style="margin:0 0 8px; font-size:14px; color:var(--muted);">前往 <a href="https://tdx.transportdata.tw/" target="_blank" rel="noopener">TDX 運輸資料流通服務平台</a> 免費註冊基礎會員並建立 API 金鑰，在下方貼上後即可取得專屬 <code>Bearer Token</code>，不限次數查詢：</p>
+    <form id="bindForm">
+      <label for="cid">TDX Client ID</label>
+      <input id="cid" required placeholder="例如：yourname-xxxxxxxx-xxxx-xxxx">
+      <label for="csec">TDX Client Secret</label>
+      <input id="csec" type="password" required placeholder="貼上您的 Client Secret">
+      <label for="lbl">裝置備註（選填）</label>
+      <input id="lbl" placeholder="例如：Muse iPhone / Claude Desktop">
+      <div style="margin-top:16px;">
+        <button class="btn" id="submitBtn" type="submit">驗證並產生專屬 Token</button>
+      </div>
+    </form>
+    <div id="resultMsg" class="msg"></div>
+    <div id="tokenOutput" style="display:none; margin-top:14px;">
+      <p style="margin:0 0 8px; font-size:13.5px;">請將以下設定加入您的 MCP Client：</p>
+      <pre id="configJson"></pre>
+      <button class="btn" onclick="copyText(document.getElementById('configJson').textContent, this)">複製設定 JSON</button>
+    </div>
+  </div>
+</div>
+
 <script>
-  (function () {
-    var nonce = ${nonceJson};
-    var statusEl = document.getElementById('status');
-    var pollUrl = '/authorize/poll?nonce=' + encodeURIComponent(nonce);
-    var stopped = false;
+function copyText(text, btn) {
+  navigator.clipboard.writeText(text).then(() => {
+    const old = btn.textContent;
+    btn.textContent = '已複製 ✓';
+    setTimeout(() => { btn.textContent = old; }, 1600);
+  });
+}
 
-    function setStatus(html, cls) {
-      statusEl.innerHTML = html;
-      statusEl.className = 'status' + (cls ? ' ' + cls : '');
-    }
+document.getElementById('bindForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById('submitBtn');
+  const msg = document.getElementById('resultMsg');
+  const out = document.getElementById('tokenOutput');
+  btn.disabled = true;
+  btn.textContent = '驗證 TDX 金鑰中...';
+  msg.className = 'msg';
+  out.style.display = 'none';
 
-    function poll() {
-      if (stopped) return;
-      fetch(pollUrl, { cache: 'no-store' })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (stopped) return;
-          if (d.status === 'ready' && d.redirect) {
-            stopped = true;
-            setStatus('✅ 綁定成功，正在返回 Gemini…', 'ok');
-            window.location.href = d.redirect;
-            return;
+  try {
+    const res = await fetch('/traffic/api/bind-tdx', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: document.getElementById('cid').value.trim(),
+        client_secret: document.getElementById('csec').value.trim(),
+        label: document.getElementById('lbl').value.trim()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      msg.className = 'msg err';
+      msg.textContent = '❌ ' + (data.error || '驗證失敗');
+    } else {
+      msg.className = 'msg ok';
+      msg.textContent = '✅ 驗證成功！已為您核發專屬 Bearer Token（請妥善保存，不會再次顯示）。';
+      const snippet = {
+        mcpServers: {
+          trafficbot: {
+            url: data.mcp_url,
+            headers: {
+              Authorization: data.auth_header
+            }
           }
-          if (d.status === 'expired') {
-            stopped = true;
-            setStatus('⏰ 連結已過期，請回到 Gemini 重新發起。', 'error');
-            return;
-          }
-          if (d.status === 'error') {
-            stopped = true;
-            setStatus('❌ ' + (d.error_description || '發生錯誤，請重新發起。'), 'error');
-            return;
-          }
-          setTimeout(poll, 2000);
-        })
-        .catch(function () {
-          if (stopped) return;
-          setTimeout(poll, 3000);
-        });
+        }
+      };
+      document.getElementById('configJson').textContent = JSON.stringify(snippet, null, 2);
+      out.style.display = 'block';
     }
-    setTimeout(poll, 1500);
-  })();
+  } catch (err) {
+    msg.className = 'msg err';
+    msg.textContent = '❌ 連線失敗，請稍後再試';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '驗證並產生專屬 Token';
+  }
+});
 </script>
 </body>
 </html>`;
 }
 
 /**
- * @param {string} message
+ * Legacy same-window OAuth authorize page (kept for backward compatibility).
+ * @param {URL} url
  */
-function errorPage(message) {
-  const msg = JSON.stringify(message);
+async function handleAuthorizePage(url) {
+  const createUrl = TRAFFIC_UPSTREAM + '/authorize/create' + url.search;
+  let data;
+  try {
+    const resp = await fetch(createUrl, { method: 'GET' });
+    data = await resp.json();
+  } catch (err) {
+    return new Response('Upstream error creating authorization session: ' + String(err), {
+      status: 502,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
+
+  if (!data || data.error) {
+    return new Response(
+      'Authorization error: ' + (data?.error_description || data?.error || 'unknown'),
+      { status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }
+    );
+  }
+
+  const nonce = JSON.stringify(data.nonce);
+  const telegramUrl = data.telegram_url;
+  const pollUrl = JSON.stringify('/authorize/poll?nonce=' + encodeURIComponent(data.nonce));
+
   const html = `<!DOCTYPE html>
-<html lang="zh-Hant"><head><meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>連結失敗</title>
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f172a;color:#e2e8f0}.card{max-width:420px;width:calc(100% - 48px);padding:32px;border-radius:16px;background:#1e293b;text-align:center}.err{color:#f87171;font-size:14px}</style>
-</head><body><div class="card"><h1>無法連結</h1><p class="err" id="m"></p></div>
-<script>document.getElementById('m').textContent=${msg};</script>
-</body></html>`;
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>TrafficBot 授權綁定</title>
+</head>
+<body style="font-family:sans-serif;padding:24px;text-align:center;">
+  <h2>TrafficBot 授權</h2>
+  <p><a href="${telegramUrl}" target="_blank" rel="noopener">開啟 Telegram 綁定</a></p>
+  <p id="status">等待綁定中…</p>
+  <script>
+    const pollUrl = ${pollUrl};
+    async function tick() {
+      try {
+        const r = await fetch(pollUrl);
+        const d = await r.json();
+        if (d.status === 'ready' && d.redirect) { window.location.href = d.redirect; return; }
+      } catch {}
+      setTimeout(tick, 2000);
+    }
+    tick();
+  </script>
+</body>
+</html>`;
+
   return new Response(html, {
-    status: 400,
+    status: 200,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
   });
 }

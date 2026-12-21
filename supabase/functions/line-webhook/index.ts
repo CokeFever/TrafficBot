@@ -488,6 +488,8 @@ function getHelpMessage(): string {
 
 💡 試用：每天可免費查詢 5 次，設定個人 API Key 後無限制
 
+📢 服務轉型通知：本 LINE Bot 預計於 2027/02/27 下線並全面轉型為 AI Agent MCP 服務：https://mcp.ixo.app/traffic
+
 有問題請洽 https://ixo.app
   `.trim();
 }
