@@ -205,7 +205,7 @@ function renderTrafficPortalHtml() {
       <p style="margin:0 0 8px; font-size:13.5px; color:var(--text);"><strong>一鍵複製給 AI Agent（如 Muse / Duet）的連線指令：</strong></p>
       <pre id="trialPrompt">請幫我連接公開的 Streamable HTTP MCP Server：https://mcp.ixo.app/traffic/mcp
 先做連線測試並列出所有可用工具，確認可用後存成可重複使用的技能：
-- Connector 名稱：ixo.app Traffic
+- Connector 名稱：Traffic by ixo.app
 - 技能/服務名稱：ixo.app 停車場與交通查詢服務</pre>
       <button class="btn" onclick="copyText(document.getElementById('trialPrompt').textContent, this)">複製連線 Prompt</button>
     </div>
@@ -301,7 +301,7 @@ document.getElementById('bindForm').addEventListener('submit', async (e) => {
       };
       const promptText =
         '請幫我連接外部的 Streamable HTTP MCP Server，先做連線測試並列出所有可用工具後存成可重複使用的技能：\\n' +
-        '- Connector 名稱：ixo.app Traffic\\n' +
+        '- Connector 名稱：Traffic by ixo.app\\n' +
         '- 技能/服務名稱：ixo.app 停車場與交通查詢服務\\n' +
         '- MCP URL: ' + data.mcp_url + '\\n' +
         '- Bearer Token (若系統會自動加 Bearer 前綴，請僅填 Token 本身): ' + data.token;

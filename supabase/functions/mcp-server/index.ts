@@ -37,7 +37,7 @@ const mcpAuthStorage = new AsyncLocalStorage<McpAuthContext>();
 const SUPPORTED_PROTOCOL_VERSION = '2025-06-18';
 
 const mcp = new McpServer({
-  name: 'ixo.app-traffic',
+  name: 'traffic-by-ixo-app',
   version: '2.0.0',
   logger: {
     error: console.error,
@@ -220,7 +220,7 @@ mcpApp.all('/mcp', async (c) => {
     try {
       const parsed = JSON.parse(jsonBody);
       if (parsed?.result?.serverInfo) {
-        parsed.result.serverInfo.title = 'ixo.app Traffic';
+        parsed.result.serverInfo.title = 'Traffic by ixo.app';
         parsed.result.serverInfo.icons = [
           {
             src: 'https://mcp.ixo.app/favicon-light.png',
