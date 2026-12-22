@@ -35,7 +35,7 @@ jobs:
           # Deploy Edge Functions
           supabase functions deploy telegram-webhook --no-verify-jwt --yes
           supabase functions deploy line-webhook --no-verify-jwt --yes
-          supabase functions deploy daily-report --no-verify-jwt --yes
+          supabase functions deploy daily-report --yes
           # MCP server: --no-verify-jwt because clients call it without a Supabase JWT;
           # auth/trial is handled by the function's own auth-trial layer.
           supabase functions deploy mcp-server --no-verify-jwt --yes

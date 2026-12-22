@@ -58,19 +58,7 @@ Deno.serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
     const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
-    const anonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
     const botToken = Deno.env.get('TELEGRAM_BOT_TOKEN')!;
-
-    // Require Supabase anon or service_role bearer token to prevent external spam triggers
-    const authHeader = req.headers.get('Authorization') || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!token || (token !== supabaseKey && (!anonKey || token !== anonKey))) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
     const supabase = createClient(supabaseUrl, supabaseKey);
 
     // Lightweight mode: ?mode=healthcheck only verifies/repairs the Telegram
