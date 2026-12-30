@@ -2530,16 +2530,35 @@ export class TdxApiClient {
         })
       ).data;
 
-      // Build trainNo -> seat status map for this OD pair
-      const seatMap = new Map<string, { standard: string; business: string }>();
-      for (const item of Array.isArray(seatStatuses) ? seatStatuses : []) {
-        const list = item.AvailableSeats || (item.TrainNo ? [item] : []);
-        for (const s of list) {
-          if (s.TrainNo && s.OriginStationID === origSt.StationID && s.DestinationStationID === destSt.StationID) {
-            seatMap.set(String(s.TrainNo), {
-              standard: s.StandardSeatStatus || 'Unknown',
-              business: s.BusinessSeatStatus || 'Unknown',
-            });
+      // Build trainNo -> seat status map (only valid for today's live trains)
+      const mapSeatCode = (code?: string) => {
+        if (!code) return undefined;
+        if (code === 'O') return 'available (O)';
+        if (code === 'L') return 'limited (L)';
+        if (code === 'X') return 'full (X)';
+        return code;
+      };
+      const seatMap = new Map<string, { standard?: string; business?: string }>();
+      if (trainDate === todayTaipei) {
+        for (const item of Array.isArray(seatStatuses) ? seatStatuses : []) {
+          const list = item.AvailableSeats || (item.TrainNo ? [item] : []);
+          for (const s of list) {
+            const trainNo = String(s.TrainNo || '');
+            if (!trainNo) continue;
+            if (Array.isArray(s.StopStations)) {
+              const origStop = s.StopStations.find((st: any) => st.StationID === origSt.StationID);
+              if (origStop) {
+                seatMap.set(trainNo, {
+                  standard: mapSeatCode(origStop.StandardSeatStatus),
+                  business: mapSeatCode(origStop.BusinessSeatStatus),
+                });
+              }
+            } else if (s.OriginStationID === origSt.StationID && s.DestinationStationID === destSt.StationID) {
+              seatMap.set(trainNo, {
+                standard: mapSeatCode(s.StandardSeatStatus),
+                business: mapSeatCode(s.BusinessSeatStatus),
+              });
+            }
           }
         }
       }
