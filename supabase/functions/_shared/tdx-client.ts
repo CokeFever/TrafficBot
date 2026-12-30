@@ -2152,11 +2152,12 @@ export class TdxApiClient {
         return Array.isArray(json) ? json : [];
       });
 
-      const stopFilter = params.stopName?.trim().toLowerCase();
+      const normTai = (s: string) => s.replace(/台/g, '臺').toLowerCase();
+      const stopFilter = params.stopName ? normTai(params.stopName.trim()) : '';
       const mapped = (Array.isArray(rawEtas) ? rawEtas : [])
         .filter((item: any) => {
           if (!stopFilter) return true;
-          const sn = (item.StopName?.Zh_tw || '').toLowerCase();
+          const sn = normTai(item.StopName?.Zh_tw || '');
           return sn.includes(stopFilter);
         })
         .map((item: any) => mapEtaItem(item))
@@ -2208,10 +2209,10 @@ export class TdxApiClient {
         .sort((a, b) => a.distance_m - b.distance_m)
         .slice(0, 5);
     } else if (params.stopName && params.stopName.trim()) {
-      const kw = params.stopName.trim().toLowerCase();
+      const kw = params.stopName.trim().replace(/台/g, '臺').toLowerCase();
       const byName = new Map<string, { name: string; distance_m: number; latitude: number; longitude: number }>();
       for (const s of stopList) {
-        if (s.name.toLowerCase().includes(kw) && !byName.has(s.name)) {
+        if (s.name.replace(/台/g, '臺').toLowerCase().includes(kw) && !byName.has(s.name)) {
           byName.set(s.name, { name: s.name, distance_m: 0, latitude: s.lat, longitude: s.lon });
         }
       }
