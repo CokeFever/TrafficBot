@@ -2204,8 +2204,7 @@ export class TdxApiClient {
           { headers: { Authorization: `Bearer ${token}` } }
         );
         if (!res.ok) {
-          console.warn(`Bus Stop City/${city} failed: ${res.status}`);
-          return [] as Array<{ id: string; name: string; lat: number; lon: number }>;
+          throw new Error(`Bus Stop City/${city} failed: ${res.status}`);
         }
         const json = await res.json();
         const arr = Array.isArray(json) ? json : [];
@@ -2357,7 +2356,7 @@ export class TdxApiClient {
             'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Section/Highway?$format=JSON',
             { headers: { Authorization: `Bearer ${token}` } }
           );
-          if (!res.ok) return {} as Record<string, any>;
+          if (!res.ok) throw new Error(`Highway Section API failed: ${res.status}`);
           const json = await res.json();
           const list = Array.isArray(json) ? json : json.Sections || Object.values(json).find(Array.isArray) || [];
           const map: Record<string, any> = {};
