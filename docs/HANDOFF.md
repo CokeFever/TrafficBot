@@ -268,3 +268,24 @@ pending=0、getMe=ixoTraffic_bot、mcp.ixo.app=200、mcp-server 未授權=401、
 | `mcp/HANDOFF.md` / `mcp/SPEC.md` / `mcp/DEPLOYMENT.md` | MCP server 細節 |
 | `docs/incident-2026-10-16-webhook-outage.md` | Webhook 中斷事件記錄 |
 | 本文件 `docs/HANDOFF.md` | 專案整體接手指南 |
+
+---
+
+## 11. 未來架構備忘：無狀態（資料庫不保留 Key）Token 設計
+
+> **狀態**：已記錄設計方案，暫不實作（目前仍維持 `mcp_api_tokens` 搭配 AES-256-GCM 加密儲存）。
+
+### 目標
+若未來希望 Supabase 資料庫**完全不儲存**使用者的 TDX `Client ID` / `Client Secret`，可改為 **Stateless Encrypted Bearer Token** 方案。
+
+### 實作方式（雙軌相容，既有用戶 0 影響）
+1. **發放新 Token（`/traffic/api/bind-tdx`）**：
+   - 驗證 TDX Key 有效後，**不寫入 `mcp_api_tokens` 資料表**。
+   - 直接使用伺服器端密鑰（`MCP_ENCRYPTION_KEY`）以 **AES-256-GCM** 將 `clientId:clientSecret` 加密，組裝成無狀態 Token 字串回傳給使用者（例如：`ixo_st_v1_<iv_b64u>.<cipher_b64u>`）。
+2. **驗證請求（`resolveMcpAuth`）**：
+   - 若 Bearer Token 以 `ixo_st_v1_` 開頭：在 Edge Function 記憶體中直接用 `MCP_ENCRYPTION_KEY` 解密還原 `tdxApiKey`，完全不查詢 `mcp_api_tokens`。
+   - 若 Bearer Token 以 `ixo_traffic_` 開頭（舊版）：維持查詢 `mcp_api_tokens` 的相容路徑，確保既有用戶無需重新綁定；若未來決定徹底清空資料表再行下線舊前綴。
+3. **取捨與注意事項**：
+   - **優點**：資料庫零留存使用者金鑰（Zero-Persistence），從架構上消除「代管庫存外洩」疑慮。
+   - **缺點**：Token 字串較長（約 150～200 字元）；後端無法單獨撤銷特定 Token（須由使用者自行至 TDX 後台刪除該組專用 Key）；`daily-report` 將無法統計「總綁定人數」，僅能依 Token SHA-256 雜湊統計呼叫次數。
+   - **關鍵相依**：`MCP_ENCRYPTION_KEY` 必須穩定保存於 Supabase Edge Functions Secrets，若更換會導致所有已發放的無狀態 Token 失效。
