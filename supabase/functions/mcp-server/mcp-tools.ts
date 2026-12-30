@@ -1,10 +1,11 @@
 // MCP tool & resource definitions for Traffic by ixo.app (MCP v2).
-// Unified 5-tool suite designed for AI Agents (Muse, Duet, Claude, Cursor, Gemini):
+// Unified 6-tool suite designed for AI Agents (Muse, Duet, Claude, Cursor, Gemini):
 //   1. query_parking  (spatial nearby search OR specific lot lookup)
 //   2. query_youbike  (YouBike 2.0 real-time bikes & docks)
 //   3. query_bus      (City & InterCity highway bus real-time ETA)
 //   4. query_traffic  (City VD/CMS + National Freeway + Provincial Highway/Expressway)
 //   5. query_rail     (THSR seats/schedule + TRA live/delay + Metro live arrivals)
+//   6. plan_transit   (north-Taiwan bus/metro/TRA/THSR transfer planning)
 
 import { TdxApiClient } from '../_shared/tdx-client.ts';
 import type { ParkingInfo, TrafficInfo } from '../_shared/tdx-client.ts';
@@ -21,6 +22,17 @@ function normalizeRadius(radius: unknown, defaultRadius = 1000): number {
   const r = typeof radius === 'number' ? radius : parseInt(String(radius ?? ''), 10);
   if (!Number.isFinite(r) || r <= 0) return defaultRadius;
   return Math.max(100, Math.min(3000, Math.round(r)));
+}
+
+function looksLikeThsrStation(text: string): boolean {
+  const raw = text.trim();
+  if (!raw) return false;
+  if (/高鐵/i.test(raw) || /hsr/i.test(raw)) return true;
+  const normalized = raw.replace(/臺/g, '台').replace(/\s+/g, '').replace(/站$/, '');
+  return [
+    '南港', '台北', '板橋', '桃園', '新竹', '苗栗',
+    '台中', '彰化', '雲林', '嘉義', '台南', '左營',
+  ].includes(normalized);
 }
 
 function buildGoogleMapsUrl(lat: number, lon: number): string {
@@ -751,6 +763,155 @@ export function registerTools(mcp: any): void {
   });
 
   // -------------------------------------------------------------------------
+  // 6. plan_transit (north-Taiwan bus/metro/TRA + THSR feeder planning)
+  // -------------------------------------------------------------------------
+  mcp.tool('plan_transit', {
+    description:
+      'Plan a door-to-door transit trip in Taipei/New Taipei/Keelung using city buses, intercity buses, ' +
+      'TRTC metro, and TRA, with up to 2 transfers and real-time first-boarding ETA. ' +
+      'If the destination is an out-of-area THSR station (e.g. "高鐵台中站" / "台中"), plans a feeder to ' +
+      'Nangang/Taipei/Banqiao plus the THSR train (timetable + standard/business seat status). ' +
+      'Optionally checks a booked THSR train with booked_thsr and returns buffer/risk. ' +
+      'Each leg is labelled realtime/scheduled/estimated. An estimated wait uses estimated_headway_min, which is a planner estimate and not an official headway. ' +
+      'Metro covers the TRTC red/orange/green/blue/brown lines only (no Circular line, Airport MRT, or light rail). THSR is not per-train live delay.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        origin: {
+          type: 'string',
+          description: 'Origin: "lat,lon", Taiwan place/address, or Google/Apple Maps URL.',
+        },
+        destination: {
+          type: 'string',
+          description:
+            'Destination: "lat,lon", Taiwan place/address, or a THSR station name (e.g. "高鐵台中站", "台中").',
+        },
+        depart_at: {
+          type: 'string',
+          description: 'Optional departure time as ISO 8601. Defaults to now in Asia/Taipei.',
+        },
+        max_transfers: {
+          type: 'number',
+          description:
+            'Maximum number of transfers (ride segments minus 1), 0-2. Defaults to 2. A THSR ride counts as a ride segment.',
+        },
+        max_walk_m: {
+          type: 'number',
+          description:
+            'Walking limit in meters (straight line x1.35). It applies to each walking leg and to the total walking of the trip. Defaults to 1000. Range 100-1500.',
+        },
+        prefer: {
+          type: 'string',
+          description: 'Ranking preference: "fastest" (default) or "fewest_transfers".',
+          enum: ['fastest', 'fewest_transfers'],
+        },
+        booked_thsr: {
+          type: 'object',
+          description:
+            'Optional booked THSR train anchor. Plans the feeder to from_station and returns buffer_min/risk_level.',
+          properties: {
+            train_no: { type: 'string', description: 'THSR train number, e.g. "0621".' },
+            date: { type: 'string', description: 'Travel date YYYY-MM-DD.' },
+            from_station: { type: 'string', description: 'Booked origin THSR station, e.g. "台北".' },
+            to_station: { type: 'string', description: 'Booked destination THSR station, e.g. "左營".' },
+          },
+          required: ['train_no', 'date', 'from_station', 'to_station'],
+        },
+      },
+      required: ['origin', 'destination'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    // deno-lint-ignore no-explicit-any
+    handler: async (args: any, ctx?: any) => {
+      return await executeWithTrialTracking(ctx, 'plan_transit', async (client) => {
+        const originText = String(args?.origin ?? '').trim();
+        const destinationText = String(args?.destination ?? '').trim();
+        if (!originText || !destinationText) {
+          return {
+            ok: false,
+            errorPayload: { error: 'origin and destination are required', code: 'insufficient_data' },
+          };
+        }
+
+        const originResolved = await resolveLocation(originText);
+        if (!originResolved) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Could not resolve origin',
+              code: 'insufficient_data',
+              origin: originText,
+            },
+          };
+        }
+
+        const destinationResolved = await resolveLocation(destinationText);
+        if (
+          !destinationResolved &&
+          !looksLikeThsrStation(destinationText) &&
+          !args?.booked_thsr
+        ) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Could not resolve destination',
+              code: 'insufficient_data',
+              destination: destinationText,
+              hint: 'Provide coordinates, a Taiwan place name, or a THSR station such as "高鐵台中站".',
+            },
+          };
+        }
+
+        const rawBooked = args?.booked_thsr;
+        const bookedThsr =
+          rawBooked && typeof rawBooked === 'object'
+            ? {
+                train_no: String(rawBooked.train_no ?? ''),
+                date: String(rawBooked.date ?? ''),
+                from_station: String(rawBooked.from_station ?? ''),
+                to_station: String(rawBooked.to_station ?? ''),
+              }
+            : undefined;
+
+        try {
+          const payload = await client.planTransit({
+            origin: {
+              lat: originResolved.latitude,
+              lon: originResolved.longitude,
+              name: originResolved.resolvedName,
+            },
+            destination: destinationResolved
+              ? {
+                  lat: destinationResolved.latitude,
+                  lon: destinationResolved.longitude,
+                  name: destinationResolved.resolvedName,
+                  text: destinationText,
+                }
+              : { text: destinationText },
+            departAt: args?.depart_at ? String(args.depart_at) : undefined,
+            maxTransfers:
+              args?.max_transfers !== undefined ? Number(args.max_transfers) : undefined,
+            maxWalkM: args?.max_walk_m !== undefined ? Number(args.max_walk_m) : undefined,
+            prefer: args?.prefer === 'fewest_transfers' ? 'fewest_transfers' : 'fastest',
+            bookedThsr,
+          });
+          return { ok: true, payload };
+        } catch (error) {
+          const code = (error as { code?: string })?.code || 'upstream_error';
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Transit planning failed',
+              code,
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
+    },
+  });
+
+  // -------------------------------------------------------------------------
   // Resource: coverage guide
   // -------------------------------------------------------------------------
   if (typeof mcp.resource === 'function') {
@@ -758,7 +919,7 @@ export function registerTools(mcp: any): void {
       'trafficbot://coverage',
       {
         name: 'Taiwan TDX Coverage Guide',
-        description: 'Coverage notes for Taiwan 22 cities/counties (parking, YouBike, bus, road traffic, rail).',
+        description: 'Coverage notes for Taiwan 22 cities/counties (parking, YouBike, bus, road traffic, rail, transit planning).',
         mimeType: 'application/json',
       },
       () => ({
@@ -767,7 +928,16 @@ export function registerTools(mcp: any): void {
             uri: 'trafficbot://coverage',
             mimeType: 'application/json',
             text: JSON.stringify({
-              tools: ['query_parking', 'query_youbike', 'query_bus', 'query_traffic', 'query_rail'],
+              tools: [
+                'query_parking',
+                'query_youbike',
+                'query_bus',
+                'query_traffic',
+                'query_rail',
+                'plan_transit',
+              ],
+              transit_planning:
+                'plan_transit: Taipei/New Taipei/Keelung bus + intercity bus + TRTC metro + TRA transfer planning (up to 2 transfers, realtime first-leg ETA). Out-of-area destinations are planned to a THSR station only; THSR data is timetable + seat status, not per-train live delay.',
               live_offstreet_parking: [
                 'Taipei (TCMSV + TDX)', 'NewTaipei', 'Taoyuan', 'Taichung', 'Tainan', 'Kaohsiung',
                 'Keelung (partial)', 'Hsinchu', 'ChanghuaCounty', 'PingtungCounty', 'YilanCounty', 'HualienCounty', 'TaitungCounty',

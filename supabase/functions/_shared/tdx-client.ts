@@ -10,6 +10,42 @@ import {
   searchPoi,
 } from './geocoding.ts';
 import { getCachedTdxToken, withTdxCache } from './tdx-cache.ts';
+import {
+  aggregateBusStops,
+  assessBookedThsr,
+  assessBookedTrainStopOrder,
+  buildMetroNetwork,
+  buildPlanGraph,
+  clampMaxWalkM,
+  combineFeederWithThsr,
+  DEFAULT_MAX_NODES,
+  DEFAULT_MAX_PATTERNS,
+  downgradeForUncertainWait,
+  ETA_STOP_NAMES_PER_FEED,
+  ESTIMATED_HEADWAY_MIN,
+  ESTIMATED_HEADWAY_WARNING,
+  filterPatternsTwoHop,
+  formatHHMM,
+  haversine,
+  mapBusEtaToPatterns,
+  mapMetroEtaToPatterns,
+  MAX_SCHEDULED_WAIT_MIN,
+  METRO_COVERAGE_WARNING,
+  pickThsrTrain,
+  planItineraries,
+  resolveBusRouteStops,
+  scopedStopUid,
+  selectEtaStopNames,
+  THSR_MIN_TRANSFER_MIN,
+  thsrConnectionWait,
+  traRouteFamily,
+  type BusEtaRecord,
+  type BusPatternRef,
+  type EtaEntry,
+  type PlanItinerary,
+  type PlanPattern,
+  type PlanStop,
+} from './transit-planner.ts';
 
 export { isMapsUrl };
 
@@ -2724,6 +2760,1575 @@ export class TdxApiClient {
       station_filter: params.station || undefined,
       total_found: arrivals.length,
       arrivals,
+    };
+  }
+
+  /**
+   * Plan a north-Taiwan (Taipei/New Taipei/Keelung) transit trip.
+   *
+   * This is intentionally a best-effort planner: bus waits outside the first
+   * boarding stop use headway estimates, metro/TRA ride times can be scheduled
+   * or estimated, and THSR legs are timetable + seat status only (not per-train
+   * live delay). See the `warnings` and `time_source` fields in the response.
+   */
+  async planTransit(params: {
+    origin: { lat: number; lon: number; name?: string };
+    destination: { lat?: number; lon?: number; name?: string; text?: string };
+    departAt?: string;
+    maxTransfers?: number;
+    maxWalkM?: number;
+    prefer?: 'fastest' | 'fewest_transfers';
+    bookedThsr?: { train_no: string; date: string; from_station: string; to_station: string };
+  }): Promise<Record<string, unknown>> {
+    const BBOX = { minLat: 24.9, maxLat: 25.35, minLon: 121.3, maxLon: 121.95 };
+    const CITIES = ['Taipei', 'NewTaipei', 'Keelung'] as const;
+    const CORE_BUS_SCOPES = new Set<string>(['Taipei', 'NewTaipei']);
+    // Feeder data exists only for these three THSR stations. Taoyuan HSR is
+    // outside the north transit bbox and has no feeder dataset.
+    const FEEDER_THSR_NAMES = ['南港', '台北', '板橋'];
+    const THSR_STATUS_SOURCE = '表定時刻 + 通阻/營運狀態 + 標準/商務餘位；非逐車次即時誤點';
+
+    type TransitStation = { id: string; name: string; en: string; lat: number; lon: number };
+
+    const warnings: string[] = [];
+    const nowMs = Date.now();
+
+    const fail = (code: string, message: string): Error => {
+      const err = new Error(message) as Error & { code?: string };
+      err.code = code;
+      return err;
+    };
+    const inBbox = (lat: number, lon: number) =>
+      lat >= BBOX.minLat && lat <= BBOX.maxLat && lon >= BBOX.minLon && lon <= BBOX.maxLon;
+    const textOf = (value: any): string =>
+      typeof value === 'string' ? value : String(value?.Zh_tw || value?.En || '');
+    const norm = (value: any): string =>
+      String(value ?? '')
+        .replace(/高鐵/g, '')
+        .replace(/hsr/gi, '')
+        .replace(/臺/g, '台')
+        .replace(/\s+/g, '')
+        .replace(/站$/i, '')
+        .replace(/station$/i, '')
+        .toLowerCase();
+    const normRoute = (value: any): string =>
+      String(value ?? '')
+        .replace(/\s+/g, '')
+        .replace(/臺/g, '台')
+        .toLowerCase();
+    const parseClock = (value: any): number | undefined => {
+      const match = String(value ?? '').match(/^(\d{1,2}):(\d{2})/);
+      if (!match) return undefined;
+      const hh = Number(match[1]);
+      const mm = Number(match[2]);
+      if (!Number.isFinite(hh) || !Number.isFinite(mm) || mm > 59) return undefined;
+      return hh * 60 + mm;
+    };
+    const dayDiff = (dateA: string, dateB: string): number => {
+      const a = Date.parse(`${dateA}T00:00:00Z`);
+      const b = Date.parse(`${dateB}T00:00:00Z`);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+      return Math.round((a - b) / 86400000);
+    };
+    const origin = params.origin;
+    if (!Number.isFinite(origin?.lat) || !Number.isFinite(origin?.lon)) {
+      throw fail('insufficient_data', 'origin requires valid lat/lon');
+    }
+    if (!inBbox(origin.lat, origin.lon)) {
+      throw fail('out_of_scope', '起點不在北北基轉乘規劃範圍');
+    }
+
+    // ---- Departure time in Asia/Taipei -------------------------------------
+    const nowTaipei = new Date(nowMs + 8 * 3600 * 1000);
+    let departDate = nowTaipei.toISOString().slice(0, 10);
+    let departMin = nowTaipei.getUTCHours() * 60 + nowTaipei.getUTCMinutes();
+    let departAtIso = new Date(nowMs).toISOString();
+
+    if (params.departAt) {
+      const raw = String(params.departAt).trim();
+      const naiveLocal = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
+      const ms = Date.parse(naiveLocal.test(raw) ? `${raw}+08:00` : raw);
+      if (!Number.isFinite(ms)) {
+        throw fail('insufficient_data', `Invalid depart_at: ${params.departAt}`);
+      }
+      const taipei = new Date(ms + 8 * 3600 * 1000);
+      departDate = taipei.toISOString().slice(0, 10);
+      departMin = taipei.getUTCHours() * 60 + taipei.getUTCMinutes();
+      departAtIso = new Date(ms).toISOString();
+    }
+
+    const rawMaxTransfers = Number(params.maxTransfers);
+    const maxTransfers = Number.isFinite(rawMaxTransfers)
+      ? Math.max(0, Math.min(2, Math.floor(rawMaxTransfers)))
+      : 2;
+    const rawMaxWalk = Number(params.maxWalkM);
+    const maxWalkM = Number.isFinite(rawMaxWalk)
+      ? clampMaxWalkM(Math.max(100, Math.round(rawMaxWalk)))
+      : 1000;
+    const prefer = params.prefer === 'fewest_transfers' ? 'fewest_transfers' : 'fastest';
+
+    const token = await this.getAccessToken();
+    const fetchJson = async (url: string, label: string): Promise<any> => {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) throw fail('upstream_error', `${label} failed: ${res.status}`);
+      return await res.json();
+    };
+
+    // ---- THSR stations (shared cache with queryRail) -----------------------
+    const thsrRaw = (
+      await withTdxCache('rail:thsr:stations:v2', 86400, async () => {
+        const json = await fetchJson(
+          'https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/Station?$format=JSON',
+          'THSR Station API'
+        );
+        if (!Array.isArray(json) || json.length === 0) {
+          throw fail('upstream_error', 'THSR Station API returned empty');
+        }
+        return json;
+      })
+    ).data as any[];
+
+    const thsrStations: TransitStation[] = (Array.isArray(thsrRaw) ? thsrRaw : [])
+      .map((s: any) => ({
+        id: String(s?.StationID ?? ''),
+        name: textOf(s?.StationName),
+        en: String(s?.StationName?.En || ''),
+        lat: Number(s?.StationPosition?.PositionLat ?? s?.PositionLat ?? 0),
+        lon: Number(s?.StationPosition?.PositionLon ?? s?.PositionLon ?? 0),
+      }))
+      .filter((s) => s.id && s.name && s.lat && s.lon);
+
+    const matchThsrStation = (raw: string): TransitStation | undefined => {
+      const kw = norm(raw);
+      if (!kw) return undefined;
+      return thsrStations.find((s) => {
+        const zh = norm(s.name);
+        const en = norm(s.en);
+        return (
+          zh === kw ||
+          en === kw ||
+          (kw.length >= 2 && (zh.includes(kw) || (en.length > 0 && en.includes(kw))))
+        );
+      });
+    };
+
+    // ---- Destination: normal north stop, THSR station, or out of scope -----
+    const destText = String(params.destination?.text ?? params.destination?.name ?? '').trim();
+    let destName = params.destination?.name || destText || undefined;
+    let destCoords =
+      Number.isFinite(params.destination?.lat) && Number.isFinite(params.destination?.lon)
+        ? { lat: Number(params.destination!.lat), lon: Number(params.destination!.lon) }
+        : undefined;
+    let thsrTarget: TransitStation | undefined;
+
+    const destStationMatch = destText ? matchThsrStation(destText) : undefined;
+    const explicitThsrText = /高鐵|hsr/i.test(destText);
+    // 「桃園站」 usually means the TRA/city station. Only treat it as THSR
+    // Taoyuan when the text explicitly says 高鐵/HSR or coordinates are near
+    // the HSR station (handled by the out-of-bbox coordinate fallback below).
+    const matchedIsTaoyuan =
+      destStationMatch !== undefined && norm(destStationMatch.name) === '桃園';
+    const effectiveDestStationMatch =
+      matchedIsTaoyuan && !explicitThsrText ? undefined : destStationMatch;
+    if (effectiveDestStationMatch && !inBbox(effectiveDestStationMatch.lat, effectiveDestStationMatch.lon)) {
+      thsrTarget = effectiveDestStationMatch;
+      destName = effectiveDestStationMatch.name;
+      if (!destCoords) {
+        destCoords = { lat: effectiveDestStationMatch.lat, lon: effectiveDestStationMatch.lon };
+      }
+    } else if (effectiveDestStationMatch && !destCoords) {
+      destCoords = { lat: effectiveDestStationMatch.lat, lon: effectiveDestStationMatch.lon };
+      destName = effectiveDestStationMatch.name;
+    }
+
+    if (!thsrTarget && destCoords && !inBbox(destCoords.lat, destCoords.lon)) {
+      let nearest: TransitStation | undefined;
+      let nearestM = 3000;
+      for (const station of thsrStations) {
+        if (inBbox(station.lat, station.lon)) continue;
+        const d = haversine(destCoords.lat, destCoords.lon, station.lat, station.lon);
+        if (d <= nearestM) {
+          nearestM = d;
+          nearest = station;
+        }
+      }
+      if (nearest) {
+        thsrTarget = nearest;
+        destName = nearest.name;
+      }
+    }
+
+    if (!destCoords && !thsrTarget && !params.bookedThsr) {
+      return {
+        origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+        destination: { name: destName || destText || null },
+        depart_at: departAtIso,
+        itineraries: [],
+        reason: 'insufficient_data',
+        warnings: [...warnings, '無法解析目的地座標或高鐵站名。'],
+        data_as_of: new Date(nowMs).toISOString(),
+      };
+    }
+
+    if (
+      !thsrTarget &&
+      destCoords &&
+      !inBbox(destCoords.lat, destCoords.lon) &&
+      !params.bookedThsr
+    ) {
+      return {
+        origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+        destination: { lat: destCoords.lat, lon: destCoords.lon, name: destName },
+        depart_at: departAtIso,
+        itineraries: [],
+        reason: 'out_of_scope',
+        warnings: [
+          ...warnings,
+          '目的地不在北北基範圍，且未對應到外縣市高鐵站；plan_transit 僅支援北北基接駁與高鐵段。',
+        ],
+        data_as_of: new Date(nowMs).toISOString(),
+      };
+    }
+
+    // ---- Booked THSR anchor ------------------------------------------------
+    let booked:
+      | { trainNo: string; date: string; from: TransitStation; to: TransitStation }
+      | undefined;
+    if (params.bookedThsr) {
+      const b = params.bookedThsr;
+      const from = matchThsrStation(b.from_station);
+      const to = matchThsrStation(b.to_station);
+      if (!from || !to) {
+        throw fail(
+          'insufficient_data',
+          `Could not match booked THSR station: ${!from ? b.from_station : b.to_station}`
+        );
+      }
+      booked = {
+        trainNo: String(b.train_no || '').trim(),
+        date: String(b.date || departDate).trim() || departDate,
+        from,
+        to,
+      };
+      if (!booked.trainNo) throw fail('insufficient_data', 'booked_thsr.train_no is required');
+    }
+
+    const fetchRawThsrTimetable = async (date: string): Promise<any[]> => {
+      const { data } = await withTdxCache(`rail:thsr:timetable:v2:${date}`, 21600, async () => {
+        const json = await fetchJson(
+          `https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/TrainDate/${encodeURIComponent(
+            date
+          )}?$format=JSON`,
+          'THSR Timetable API'
+        );
+        if (!Array.isArray(json) || json.length === 0) {
+          throw fail('upstream_error', 'THSR Timetable API returned empty');
+        }
+        return json;
+      });
+      return (Array.isArray(data) ? data : []) as any[];
+    };
+
+    const loadBookedTrain = async (
+      trainNo: string,
+      date: string,
+      from: TransitStation,
+      to: TransitStation
+    ): Promise<any | null> => {
+      const target = String(trainNo).trim().padStart(4, '0');
+      const raw = await fetchRawThsrTimetable(date);
+      for (const t of raw) {
+        const no = String(t?.DailyTrainInfo?.TrainNo ?? '').trim();
+        if (no.padStart(4, '0') !== target) continue;
+        const stopTimes = Array.isArray(t?.StopTimes) ? t.StopTimes : [];
+        const stationIds = stopTimes.map((st: any) => String(st?.StationID ?? ''));
+        const order = assessBookedTrainStopOrder(stationIds, from.id, to.id);
+        if (order === 'reverse') {
+          throw fail(
+            'insufficient_data',
+            `已訂高鐵車次 ${trainNo} 停靠順序為 ${to.name}→${from.name}，與 ${from.name}→${to.name} 方向相反`
+          );
+        }
+        if (order === 'missing') continue;
+        const fromIndex = stationIds.indexOf(from.id);
+        const toIndex = stationIds.indexOf(to.id, fromIndex + 1);
+        const o = stopTimes[fromIndex];
+        const d = stopTimes[toIndex];
+        if (!o || !d) continue;
+        const depMin = parseClock(o.DepartureTime || o.ArrivalTime);
+        const arrMin = parseClock(d.ArrivalTime || d.DepartureTime);
+        if (depMin === undefined || arrMin === undefined) continue;
+        const found: any = {
+          train_no: no || trainNo,
+          departure_time: String(o.DepartureTime || o.ArrivalTime || '').slice(0, 5),
+          arrival_time: String(d.ArrivalTime || d.DepartureTime || '').slice(0, 5),
+          _depMin: depMin,
+          _arrMin: arrMin < depMin ? arrMin + 1440 : arrMin,
+        };
+        try {
+          const rail = await this.queryRail({
+            system: 'thsr',
+            origin: from.name,
+            destination: to.name,
+            date,
+            timeAfter: found.departure_time,
+          });
+          const trains = Array.isArray((rail as any)?.trains) ? (rail as any).trains : [];
+          const seat = trains.find(
+            (x: any) => String(x.train_no ?? '').trim().padStart(4, '0') === target
+          );
+          if (seat) {
+            found.standard_seat_status = seat.standard_seat_status;
+            found.business_seat_status = seat.business_seat_status;
+          }
+        } catch {
+          warnings.push('高鐵餘位查詢失敗，已訂班次仍以表定時刻呈現。');
+        }
+        return found;
+      }
+      return null;
+    };
+
+    const combineWithThsr = (
+      feeder: PlanItinerary,
+      from: TransitStation,
+      to: TransitStation,
+      train: any,
+      maxWaitMin?: number
+    ): PlanItinerary | null =>
+      combineFeederWithThsr({
+        feeder,
+        departMin,
+        maxTransfers,
+        from: { stopId: `thsr:${from.id}`, name: from.name, lat: from.lat, lon: from.lon },
+        to: { stopId: `thsr:${to.id}`, name: to.name, lat: to.lat, lon: to.lon },
+        train: {
+          trainNo: String(train.train_no),
+          depMin: train._depMin,
+          arrMin: train._arrMin,
+          standardSeatStatus: train.standard_seat_status,
+          businessSeatStatus: train.business_seat_status,
+        },
+        maxWaitMin,
+      });
+
+    // A booked departure outside the four north THSR stations cannot be fed by
+    // the north bus/metro/TRA dataset. Return an honest anchor check instead.
+    if (booked && !FEEDER_THSR_NAMES.includes(norm(booked.from.name))) {
+      const train = await loadBookedTrain(booked.trainNo, booked.date, booked.from, booked.to);
+      if (!train) {
+        throw fail(
+          'insufficient_data',
+          `找不到已訂高鐵車次 ${booked.trainNo}（${booked.date} ${booked.from.name}→${booked.to.name}）`
+        );
+      }
+      return {
+        origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+        destination: { lat: booked.to.lat, lon: booked.to.lon, name: booked.to.name },
+        depart_at: departAtIso,
+        itineraries: [],
+        reason: 'out_of_scope',
+        warnings: [
+          ...warnings,
+          '訂位上車站不在南港/台北/板橋三個可接駁高鐵站，無法規劃北北基接駁。',
+        ],
+        data_as_of: new Date(nowMs).toISOString(),
+        booked_thsr_check: {
+          train_no: String(train.train_no),
+          date: booked.date,
+          from_station: booked.from.name,
+          to_station: booked.to.name,
+          thsr_departure_time: train.departure_time,
+          thsr_arrival_time: train.arrival_time,
+          standard_seat_status: train.standard_seat_status,
+          business_seat_status: train.business_seat_status,
+          feeder_arrival_time: null,
+          buffer_min: null,
+          risk_level: 'unknown',
+          suggested_action: '上車站不在北北基接駁範圍，請自行確認前往車站時間。',
+          thsr_status_source: THSR_STATUS_SOURCE,
+        },
+      };
+    }
+
+    // ---- Static/dynamic north transit data ---------------------------------
+    type BusStopWithScope = {
+      stopUid: string;
+      stopId: string;
+      stationId: string;
+      name: string;
+      lat: number;
+      lon: number;
+      scope: string;
+    };
+    type CompactRoute = {
+      routeName: string;
+      subRouteUid?: string;
+      subRouteName?: string;
+      direction: number;
+      stops: Array<{ stopUid: string; stopId: string }>;
+    };
+
+    const degraded = <T,>(
+      result: PromiseSettledResult<T>,
+      label: string,
+      fallback: T
+    ): T => {
+      if (result.status === 'fulfilled') return result.value;
+      warnings.push(`${label}取得失敗，已降級略過相關資料。`);
+      return fallback;
+    };
+
+    const busStopScopes = [...CITIES, 'InterCity'] as const;
+    const busStopPromises = busStopScopes.map((scope) =>
+      withTdxCache(`transit:bus:stops:v2:${scope}`, 86400, async () => {
+        const url =
+          scope === 'InterCity'
+            ? 'https://tdx.transportdata.tw/api/basic/v2/Bus/Stop/InterCity?$select=StopUID,StopID,StopName,StopPosition,StationID&$format=JSON'
+            : `https://tdx.transportdata.tw/api/basic/v2/Bus/Stop/City/${scope}?$select=StopUID,StopID,StopName,StopPosition,StationID&$format=JSON`;
+        const json = await fetchJson(url, `Bus Stop ${scope}`);
+        const arr = Array.isArray(json) ? json : [];
+        return arr
+          .map((s: any) => ({
+            stopUid: String(s?.StopUID ?? ''),
+            stopId: String(s?.StopID ?? ''),
+            stationId: String(s?.StationID ?? ''),
+            name: textOf(s?.StopName),
+            lat: Number(s?.StopPosition?.PositionLat ?? 0),
+            lon: Number(s?.StopPosition?.PositionLon ?? 0),
+            scope,
+          }))
+          .filter((s) => s.stopUid && s.name && s.lat && s.lon);
+      }).then((r) => r.data as BusStopWithScope[])
+    );
+
+    const metroStationsPromise = withTdxCache('transit:metro:stations:v1:TRTC', 86400, async () => {
+      const json = await fetchJson(
+        'https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/Station/TRTC?$format=JSON',
+        'Metro Station TRTC'
+      );
+      const arr = Array.isArray(json) ? json : [];
+      return arr
+        .map((s: any) => ({
+          id: String(s?.StationID ?? ''),
+          name: textOf(s?.StationName),
+          lat: Number(s?.StationPosition?.PositionLat ?? 0),
+          lon: Number(s?.StationPosition?.PositionLon ?? 0),
+        }))
+        .filter((s: any) => s.id && s.name && s.lat && s.lon);
+    }).then((r) => r.data as any[]);
+
+    const metroLinesPromise = withTdxCache('transit:metro:lines:v2:TRTC', 86400, async () => {
+      const json = await fetchJson(
+        'https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/StationOfLine/TRTC?$format=JSON',
+        'Metro StationOfLine TRTC'
+      );
+      const arr = Array.isArray(json) ? json : [];
+      // TRTC StationOfLine splits main/branch lines across multiple records with
+      // the same LineID and distinct LineNo (e.g. O-1 / O-2). Merge by LineID so
+      // branch junctions are preserved and patternIds never collide.
+      const sortedArr = arr.slice().sort((a: any, b: any) =>
+        String(a?.LineNo ?? '').localeCompare(String(b?.LineNo ?? ''))
+      );
+      const merged = new Map<
+        string,
+        {
+          lineId: string;
+          lineName: string;
+          stationIds: string[];
+          seen: Set<string>;
+          flat: Array<{ id: string; seq: number }>;
+        }
+      >();
+      for (const item of sortedArr) {
+        const lineId = String(item?.LineID ?? '').trim();
+        if (!lineId) continue;
+        const rawName = textOf(item?.LineName);
+        let entry = merged.get(lineId);
+        if (!entry) {
+          entry = {
+            lineId,
+            lineName: rawName || lineId,
+            stationIds: [],
+            seen: new Set<string>(),
+            flat: [],
+          };
+          merged.set(lineId, entry);
+        } else if (entry.lineName === lineId && rawName) {
+          entry.lineName = rawName;
+        }
+        if (Array.isArray(item?.Stations)) {
+          const stationIds = item.Stations.slice()
+            .sort((a: any, b: any) => Number(a?.Sequence ?? 0) - Number(b?.Sequence ?? 0))
+            .map((s: any) => String(s?.StationID ?? '').trim())
+            .filter(Boolean);
+          for (const sid of stationIds) {
+            if (!entry.seen.has(sid)) {
+              entry.seen.add(sid);
+              entry.stationIds.push(sid);
+            }
+          }
+        } else if (item?.StationID) {
+          entry.flat.push({ id: String(item.StationID).trim(), seq: Number(item.Sequence ?? 0) });
+        }
+      }
+      const lines: Array<{ lineId: string; lineName: string; stationIds: string[] }> = [];
+      for (const entry of merged.values()) {
+        if (entry.flat.length > 0) {
+          entry.flat.sort((a, b) => a.seq - b.seq);
+          for (const s of entry.flat) {
+            if (s.id && !entry.seen.has(s.id)) {
+              entry.seen.add(s.id);
+              entry.stationIds.push(s.id);
+            }
+          }
+        }
+        if (entry.stationIds.length > 0) {
+          lines.push({
+            lineId: entry.lineId,
+            lineName: entry.lineName,
+            stationIds: entry.stationIds,
+          });
+        }
+      }
+      return lines;
+    }).then((r) => r.data as Array<{ lineId: string; lineName: string; stationIds: string[] }>);
+
+    const metroS2SPromise = withTdxCache('transit:metro:s2s:v2:TRTC', 86400, async () => {
+      const json = await fetchJson(
+        'https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/S2STravelTime/TRTC?$format=JSON',
+        'Metro S2STravelTime TRTC'
+      );
+      const arr = Array.isArray(json) ? json : [];
+      const entries: any[] = [];
+      for (const item of arr) {
+        if (Array.isArray(item?.TravelTimes)) entries.push(...item.TravelTimes);
+        else entries.push(item);
+      }
+      // S2S time is RunTime + StopTime. TDX normally reports seconds; accept
+      // already-minute values when every value is small.
+      const rawTimes = entries.map((e) => {
+        const run = Number(e?.RunTime ?? 0);
+        const stop = Number(e?.StopTime ?? 0);
+        const sum =
+          (Number.isFinite(run) ? run : 0) + (Number.isFinite(stop) ? stop : 0);
+        return sum > 0 ? sum : Number(e?.TravelTime ?? 0);
+      });
+      const divisor = rawTimes.some((v) => Number.isFinite(v) && v > 30) ? 60 : 1;
+      return entries
+        .map((e, index) => ({
+          from: String(e?.FromStationID ?? ''),
+          to: String(e?.ToStationID ?? ''),
+          minutes: Number(rawTimes[index] ?? 0) / divisor,
+        }))
+        .filter((e) => e.from && e.to && Number.isFinite(e.minutes) && e.minutes > 0);
+    }).then((r) => r.data as Array<{ from: string; to: string; minutes: number }>);
+
+    const metroTransfersPromise = withTdxCache('transit:metro:transfers:v1:TRTC', 86400, async () => {
+      const json = await fetchJson(
+        'https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/LineTransfer/TRTC?$format=JSON',
+        'Metro LineTransfer TRTC'
+      );
+      const arr = Array.isArray(json) ? json : [];
+      return arr
+        .map((e: any) => {
+          const raw = Number(e?.TransferTime ?? e?.TransferTimeMin ?? e?.WalkTime ?? 0);
+          return {
+            from: String(e?.FromStationID ?? ''),
+            to: String(e?.ToStationID ?? ''),
+            minutes: raw > 30 ? raw / 60 : raw,
+          };
+        })
+        .filter((e: any) => e.from && e.to && Number.isFinite(e.minutes) && e.minutes >= 0);
+    }).then((r) => r.data as Array<{ from: string; to: string; minutes: number }>);
+
+    const traStationsPromise = withTdxCache('rail:tra:stations:v3_1', 86400, async () => {
+      const json = await fetchJson(
+        'https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/Station?$format=JSON',
+        'TRA Station API'
+      );
+      const arr = Array.isArray(json) ? json : json?.Stations || [];
+      if (arr.length === 0) throw fail('upstream_error', 'TRA Station API returned empty');
+      return arr;
+    }).then((r) => r.data as any[]);
+
+    const metroLivePromise = withTdxCache('rail:metro:live:TRTC', 30, async () => {
+      const json = await fetchJson(
+        'https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/LiveBoard/TRTC?$format=JSON',
+        'Metro LiveBoard TRTC'
+      );
+      return Array.isArray(json) ? json : [];
+    }).then((r) => r.data as any[]);
+
+    const [
+      taipeiStopsResult,
+      newTaipeiStopsResult,
+      keelungStopsResult,
+      intercityStopsResult,
+      metroStationsResult,
+      metroLinesResult,
+      metroS2SResult,
+      metroTransfersResult,
+      traStationsResult,
+      metroLiveResult,
+    ] = await Promise.allSettled([
+      busStopPromises[0],
+      busStopPromises[1],
+      busStopPromises[2],
+      busStopPromises[3],
+      metroStationsPromise,
+      metroLinesPromise,
+      metroS2SPromise,
+      metroTransfersPromise,
+      traStationsPromise,
+      metroLivePromise,
+    ] as const);
+
+    const busStopResults = [
+      taipeiStopsResult,
+      newTaipeiStopsResult,
+      keelungStopsResult,
+      intercityStopsResult,
+    ];
+    const busStopLists: BusStopWithScope[] = [];
+    let coreStopFailure: string | undefined;
+    busStopScopes.forEach((scope, index) => {
+      const result = busStopResults[index];
+      if (result.status === 'fulfilled') {
+        for (const stop of result.value) busStopLists.push(stop);
+      } else if (CORE_BUS_SCOPES.has(scope)) {
+        coreStopFailure = coreStopFailure || scope;
+      } else {
+        warnings.push(`${scope} 公車站牌資料取得失敗，已降級略過該來源站牌。`);
+      }
+    });
+    if (coreStopFailure) {
+      throw fail('upstream_error', `Bus Stop ${coreStopFailure} failed`);
+    }
+
+    const metroStationsRaw = degraded<any[]>(metroStationsResult, '捷運車站資料', []);
+    const metroLinesRaw = degraded<Array<{ lineId: string; lineName: string; stationIds: string[] }>>(
+      metroLinesResult,
+      '捷運路線資料',
+      []
+    );
+    const metroS2SRaw = degraded<Array<{ from: string; to: string; minutes: number }>>(
+      metroS2SResult,
+      '捷運 S2S 站間資料',
+      []
+    );
+    const metroTransfersRaw = degraded<Array<{ from: string; to: string; minutes: number }>>(
+      metroTransfersResult,
+      '捷運 LineTransfer 資料',
+      []
+    );
+    const traStationsRaw = degraded<any[]>(traStationsResult, '台鐵車站資料', []);
+    const metroLiveRaw = degraded<any[]>(metroLiveResult, '捷運即時到站資料', []);
+
+    // ---- Index stops --------------------------------------------------------
+    // StopUID is the only cross-agency-safe key. StopID is indexed per scope
+    // for legacy feeds that omit StopUID.
+    const busStopMap = new Map<string, BusStopWithScope>();
+    const busStopIdIndex = new Map<string, Map<string, string>>();
+    for (const s of busStopLists) {
+      // The same StopUID text in two feeds is two different stops.
+      const scopedUid = scopedStopUid(s.scope, s.stopUid);
+      if (!busStopMap.has(scopedUid)) busStopMap.set(scopedUid, s);
+      const index = busStopIdIndex.get(s.scope) || new Map<string, string>();
+      if (!index.has(s.stopId)) index.set(s.stopId, s.stopUid);
+      busStopIdIndex.set(s.scope, index);
+    }
+    if (busStopMap.size === 0) {
+      throw fail('upstream_error', 'Bus Stop APIs returned no usable stops');
+    }
+
+    const aggregatedBus = aggregateBusStops(
+      Array.from(busStopMap.values()).map((s) => ({
+        stopUid: s.stopUid,
+        stopId: s.stopId,
+        stationId: s.stationId,
+        name: s.name,
+        lat: s.lat,
+        lon: s.lon,
+        scope: s.scope,
+      }))
+    );
+
+    const metroStationMap = new Map<string, { id: string; name: string; lat: number; lon: number }>();
+    for (const s of metroStationsRaw) {
+      if (!metroStationMap.has(s.id)) metroStationMap.set(s.id, s);
+    }
+
+    const traStationMap = new Map<string, { id: string; name: string; lat: number; lon: number }>();
+    for (const s of traStationsRaw) {
+      const id = String(s?.StationID ?? '').trim();
+      const lat = Number(s?.StationPosition?.PositionLat ?? 0);
+      const lon = Number(s?.StationPosition?.PositionLon ?? 0);
+      const name = textOf(s?.StationName);
+      if (id && name && lat && lon && inBbox(lat, lon)) {
+        traStationMap.set(id, { id, name, lat, lon });
+      }
+    }
+
+    // ---- TRA timetable (v3 compact cache; only trains touching the bbox) ---
+    const loadTraTimetable = async (date: string): Promise<any[]> => {
+      const { data } = await withTdxCache(`transit:tra:timetable:v3_1:${date}`, 21600, async () => {
+        const json = await fetchJson(
+          `https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/DailyTrainTimetable/TrainDate/${encodeURIComponent(
+            date
+          )}?$format=JSON`,
+          'TRA DailyTrainTimetable API'
+        );
+        const arr = Array.isArray(json)
+          ? json
+          : json?.TrainTimetables || json?.DailyTimetables || [];
+        const out: any[] = [];
+        for (const t of arr) {
+          const trainNo = String(
+            t?.TrainInfo?.TrainNo ?? t?.DailyTrainInfo?.TrainNo ?? t?.TrainNo ?? ''
+          ).trim();
+          if (!trainNo) continue;
+          const stopTimes = Array.isArray(t?.StopTimes) ? t.StopTimes : [];
+          const kept: any[] = [];
+          for (const st of stopTimes) {
+            const stationId = String(st?.StationID ?? st?.StopStationID ?? '').trim();
+            if (!traStationMap.has(stationId)) continue;
+            const arrMin = parseClock(st?.ArrivalTime);
+            const depMin = parseClock(st?.DepartureTime);
+            if (arrMin === undefined && depMin === undefined) continue;
+            kept.push({
+              stationId,
+              seq: Number(st?.StopSequence ?? kept.length + 1),
+              arriveMin: arrMin ?? depMin,
+              departMin: depMin ?? arrMin,
+            });
+          }
+          if (kept.length < 2) continue;
+          kept.sort((a, b) => a.seq - b.seq);
+          let previous = -Infinity;
+          for (const k of kept) {
+            while (k.arriveMin < previous - 720) k.arriveMin += 1440;
+            while (k.departMin < k.arriveMin - 720) k.departMin += 1440;
+            if (k.departMin < k.arriveMin) k.departMin = k.arriveMin;
+            previous = Math.max(k.arriveMin, k.departMin);
+          }
+          out.push({
+            trainNo,
+            trainType: textOf(
+              t?.TrainInfo?.TrainTypeName ?? t?.DailyTrainInfo?.TrainTypeName ?? t?.TrainTypeName
+            ),
+            lineName: textOf(
+              t?.TrainInfo?.LineName ?? t?.DailyTrainInfo?.LineName ?? t?.LineName
+            ),
+            tripLine: String(
+              t?.TrainInfo?.TripLine ?? t?.DailyTrainInfo?.TripLine ?? t?.TripLine ?? ''
+            ),
+            direction: String(
+              t?.TrainInfo?.Direction ?? t?.DailyTrainInfo?.Direction ?? t?.Direction ?? ''
+            ),
+            firstStationId: String(kept[0]?.stationId ?? ''),
+            lastStationId: String(kept[kept.length - 1]?.stationId ?? ''),
+            stops: kept,
+          });
+        }
+        return out;
+      });
+      return (Array.isArray(data) ? data : []) as any[];
+    };
+
+    const traDates = [departDate];
+    if (departMin > 22 * 60) {
+      traDates.push(
+        new Date(Date.parse(`${departDate}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+      );
+    }
+    const traResults = await Promise.allSettled(traDates.map((date) => loadTraTimetable(date)));
+    const traTimetable: any[] = [];
+    traResults.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        warnings.push(`台鐵 ${traDates[index]} 時刻表取得失敗，已略過該日台鐵班次。`);
+        return;
+      }
+      if (result.value.length === 0) {
+        warnings.push(`台鐵 ${traDates[index]} 時刻表沒有可用班次，未納入該日台鐵。`);
+      }
+      const dayOffset = index === 0 ? 0 : 1440;
+      for (const train of result.value) {
+        traTimetable.push({
+          ...train,
+          date: traDates[index],
+          stops: (train.stops as any[]).map((s) => ({
+            ...s,
+            arriveMin: Number(s.arriveMin) + dayOffset,
+            departMin: Number(s.departMin) + dayOffset,
+          })),
+        });
+      }
+    });
+
+    // ---- Bus StopOfRoute (compact cache) -----------------------------------
+    const routeScopes = [...CITIES, 'InterCity'] as const;
+    const routeResults = await Promise.allSettled(
+      routeScopes.map((scope) =>
+        withTdxCache(`transit:bus:routes:v3:${scope}`, 86400, async () => {
+          const url =
+            scope === 'InterCity'
+              ? 'https://tdx.transportdata.tw/api/basic/v2/Bus/StopOfRoute/InterCity?$select=RouteUID,RouteName,SubRouteUID,SubRouteName,Direction,Stops&$format=JSON'
+              : `https://tdx.transportdata.tw/api/basic/v2/Bus/StopOfRoute/City/${scope}?$select=RouteUID,RouteName,SubRouteUID,SubRouteName,Direction,Stops&$format=JSON`;
+          const json = await fetchJson(url, `Bus StopOfRoute ${scope}`);
+          const arr = Array.isArray(json) ? json : [];
+          return arr
+            .map((r: any) => {
+              const stops = Array.isArray(r?.Stops) ? r.Stops.slice() : [];
+              stops.sort(
+                (a: any, b: any) => Number(a?.StopSequence ?? 0) - Number(b?.StopSequence ?? 0)
+              );
+              const subRouteUid = String(r?.SubRouteUID ?? '').trim() || undefined;
+              const subRouteName = textOf(r?.SubRouteName).trim() || undefined;
+              return {
+                routeName: textOf(r?.RouteName),
+                subRouteUid,
+                subRouteName,
+                direction: Number(r?.Direction ?? 0),
+                stops: stops
+                  .map((s: any) => ({
+                    stopUid: String(s?.StopUID ?? ''),
+                    stopId: String(s?.StopID ?? ''),
+                  }))
+                  .filter((s: { stopUid: string; stopId: string }) => s.stopUid || s.stopId),
+              };
+            })
+            .filter((r: CompactRoute) => r.routeName && r.stops.length >= 2);
+        }).then((r) => r.data as CompactRoute[])
+      )
+    );
+    const routeData: Record<string, CompactRoute[]> = {};
+    const failedRouteScopes = new Set<string>();
+    let coreRouteFailure: string | undefined;
+    routeScopes.forEach((scope, index) => {
+      const result = routeResults[index];
+      if (result.status === 'fulfilled') {
+        routeData[scope] = result.value;
+      } else {
+        routeData[scope] = [];
+        failedRouteScopes.add(scope);
+        if (CORE_BUS_SCOPES.has(scope)) {
+          coreRouteFailure = coreRouteFailure || scope;
+        } else {
+          warnings.push(`${scope} 公車路線資料取得失敗，已降級略過該來源路線。`);
+        }
+      }
+    });
+    if (coreRouteFailure) {
+      throw fail('upstream_error', `Bus StopOfRoute ${coreRouteFailure} failed`);
+    }
+
+    // ---- Realtime first-boarding data ---------------------------------------
+    const dataAsOfCandidates: string[] = [];
+    const nowDay = nowTaipei.toISOString().slice(0, 10);
+    const nowMinInDepartFrame =
+      nowTaipei.getUTCHours() * 60 + nowTaipei.getUTCMinutes() - dayDiff(departDate, nowDay) * 1440;
+    const realtimeApplicable = Math.abs(departMin - nowMinInDepartFrame) <= 30;
+
+    const directionLabel = (direction: number): string =>
+      direction === 0
+        ? 'outbound'
+        : direction === 1
+        ? 'inbound'
+        : direction === 2
+        ? 'loop'
+        : String(direction);
+
+    // Bus ETA covers each feed that has a stop in walking reach of the origin:
+    // the origin city, the adjacent cities, and InterCity (9026 and others).
+    const busEtaRecords: BusEtaRecord[] = [];
+    if (realtimeApplicable) {
+      const etaReachM = Math.max(500, maxWalkM);
+      const etaNames = selectEtaStopNames(busStopLists, origin, etaReachM, ETA_STOP_NAMES_PER_FEED);
+      const allNames = selectEtaStopNames(busStopLists, origin, etaReachM, Number.MAX_SAFE_INTEGER);
+      if (Array.from(allNames).some(([scope, names]) => names.length > etaNames.get(scope)!.length)) {
+        warnings.push(
+          `起點步行範圍內的站牌較多，即時 ETA 與末班車狀態只查每個來源最近 ${ETA_STOP_NAMES_PER_FEED} 個站名；其餘站牌的等待時間為估計值。`
+        );
+      }
+      const etaScopes = Array.from(etaNames.keys());
+      const etaResults = await Promise.allSettled(
+        etaScopes.map((scope) => {
+          const names = etaNames.get(scope)!;
+          const filterExpr = names
+            .map((name) => `StopName/Zh_tw eq '${name.replace(/'/g, "''")}'`)
+            .join(' or ');
+          const base =
+            scope === 'InterCity'
+              ? 'https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/InterCity'
+              : `https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/${scope}`;
+          return withTdxCache(`transit:bus:eta:v2:${scope}:${names.join('|')}`, 30, async () => {
+            const json = await fetchJson(
+              `${base}?$filter=${encodeURIComponent(filterExpr)}&$format=JSON`,
+              `Bus ETA ${scope}`
+            );
+            return (Array.isArray(json) ? json : []).map((item: any) => {
+              const rawDirection = Number(item?.Direction);
+              const status = Number(item?.StopStatus ?? 0);
+              const subRouteUid = String(item?.SubRouteUID ?? '').trim() || undefined;
+              const subRouteName = textOf(item?.SubRouteName).trim() || undefined;
+              return {
+                scope,
+                routeName: textOf(item?.RouteName),
+                subRouteUid,
+                subRouteName,
+                direction:
+                  rawDirection === 0 || rawDirection === 1 || rawDirection === 2
+                    ? directionLabel(rawDirection)
+                    : undefined,
+                stopUid: String(item?.StopUID ?? ''),
+                stopId: String(item?.StopID ?? ''),
+                estimateMin:
+                  status === 0 && typeof item?.EstimateTime === 'number'
+                    ? item.EstimateTime / 60
+                    : undefined,
+                // 1: not departed yet; 2: stop skipped (traffic control);
+                // 3: last bus passed; 4: no service today.
+                blockedStatus:
+                  status === 3
+                    ? 'last_bus_passed'
+                    : status === 4
+                    ? 'no_service_today'
+                    : status === 2
+                    ? 'stop_skipped'
+                    : status === 1
+                    ? 'not_departed'
+                    : undefined,
+                updateTime: item?.UpdateTime || item?.SrcUpdateTime || undefined,
+              };
+            });
+          }).then((r) => r.data as Array<BusEtaRecord & { updateTime?: string }>);
+        })
+      );
+      etaResults.forEach((result, index) => {
+        if (result.status === 'rejected') {
+          warnings.push(
+            `${etaScopes[index]} 公車即時 ETA 取得失敗，該範圍首段等待時間改用表定或估算。`
+          );
+          return;
+        }
+        for (const record of result.value) {
+          busEtaRecords.push(record);
+          if (record.updateTime) dataAsOfCandidates.push(record.updateTime);
+        }
+      });
+    } else {
+      warnings.push('depart_at 距現在超過 30 分鐘，未套用即時 ETA 與末班車排除。');
+    }
+
+    // TRTC EstimateTime is in minutes. Only the terminal station decides which
+    // alighting stops a train serves, so an entry without a terminal is not kept.
+    // An entry with no estimate, or with a service status other than normal (0),
+    // is not an arrival.
+    const liveByStation = new Map<string, EtaEntry[]>();
+    for (const m of metroLiveRaw) {
+      const stationId = String(m?.StationID ?? '');
+      const destinationId = String(m?.DestinationStationID ?? m?.DestinationStaionID ?? '');
+      const rawMinutes = m?.EstimateTime;
+      if (typeof rawMinutes !== 'number' || !Number.isFinite(rawMinutes) || rawMinutes < 0) continue;
+      if (m?.ServiceStatus !== undefined && m.ServiceStatus !== null && Number(m.ServiceStatus) !== 0) {
+        continue;
+      }
+      if (!stationId || !destinationId) continue;
+      const list = liveByStation.get(stationId) || [];
+      list.push({ destinationId, minutes: rawMinutes === 0 ? 0.5 : rawMinutes });
+      liveByStation.set(stationId, list);
+      const update = m?.UpdateTime || m?.SrcUpdateTime;
+      if (update) dataAsOfCandidates.push(update);
+    }
+
+    // ---- Build planner patterns --------------------------------------------
+    const patterns: PlanPattern[] = [];
+    const plannerStops = new Map<string, PlanStop>();
+    const realtimeDepartures: Record<string, number> = {};
+    const walkTimeOverrides: Record<string, number> = {};
+
+    for (const node of aggregatedBus.nodes) plannerStops.set(node.id, node);
+    for (const s of metroStationMap.values()) {
+      plannerStops.set(`metro:${s.id}`, { ...s, id: `metro:${s.id}`, kind: 'metro' });
+    }
+    for (const s of traStationMap.values()) {
+      plannerStops.set(`tra:${s.id}`, { ...s, id: `tra:${s.id}`, kind: 'tra' });
+    }
+    for (const s of thsrStations) {
+      plannerStops.set(`thsr:${s.id}`, {
+        id: `thsr:${s.id}`,
+        name: s.name,
+        lat: s.lat,
+        lon: s.lon,
+        kind: 'thsr',
+      });
+    }
+
+    // ---- Metro: S2S edges define the network, not StationOfLine order ------
+    const metroNetwork = buildMetroNetwork({
+      lines: metroLinesRaw,
+      s2sEdges: metroS2SRaw,
+      knownStationIds: metroStationMap.keys(),
+      excludedLineIds: ['Y'],
+      patternPrefix: 'metro:TRTC:',
+      estimatedHeadwayMin: ESTIMATED_HEADWAY_MIN.metro,
+    });
+    warnings.push(...metroNetwork.warnings);
+    patterns.push(...metroNetwork.patterns);
+    const s2sMinutes = metroNetwork.s2sMinutes;
+    if (metroLinesRaw.length === 0 || metroStationMap.size === 0) {
+      warnings.push('捷運路線或車站資料為空，本次未納入捷運。');
+    }
+    warnings.push(METRO_COVERAGE_WARNING);
+
+    if (realtimeApplicable) {
+      Object.assign(
+        realtimeDepartures,
+        mapMetroEtaToPatterns({
+          patterns: metroNetwork.patterns,
+          adjacency: metroNetwork.adjacency,
+          liveByStation,
+          nowMin: nowMinInDepartFrame,
+        })
+      );
+    }
+    for (const transfer of metroTransfersRaw) {
+      walkTimeOverrides[`metro:${transfer.from}|metro:${transfer.to}`] = transfer.minutes;
+    }
+
+    // ---- TRA: per-stop scheduled arrival/departure minutes -----------------
+    // Each train is one pattern. A train with a departure in the next 3 hours
+    // stays: a trip has at most three rides and no wait over 90 minutes. Of
+    // the other trains, one stays for each stop sequence. Nobody can board
+    // it, but it lets the planner tell no_service (the line exists) from
+    // no_route.
+    const traWindowEndMin = departMin + 180;
+    const traSequencesOutsideWindow = new Set<string>();
+    for (const train of traTimetable) {
+      const trainStops = train.stops as any[];
+      if (trainStops.length < 2) continue;
+      const inWindow = trainStops.some(
+        (s) => Number(s.departMin) >= departMin && Number(s.departMin) <= traWindowEndMin
+      );
+      if (!inWindow) {
+        const sequence = trainStops.map((s) => s.stationId).join('>');
+        if (traSequencesOutsideWindow.has(sequence)) continue;
+        traSequencesOutsideWindow.add(sequence);
+      }
+      patterns.push({
+        id: `tra:${train.trainNo}:${train.date || departDate}:${patterns.length}`,
+        mode: 'tra',
+        routeName: `台鐵 ${train.trainNo}`,
+        direction: train.trainType || undefined,
+        stops: trainStops.map((s, index) => ({
+          stopId: `tra:${s.stationId}`,
+          seq: index + 1,
+          arriveMin: Number(s.arriveMin),
+          departMin: Number(s.departMin),
+        })),
+        estimatedHeadwayMin: 0,
+        speedKmh: 65,
+        dwellSec: 30,
+        departures: trainStops.map((s) => ({
+          stopId: `tra:${s.stationId}`,
+          departMin: Number(s.departMin),
+        })),
+        family: traRouteFamily({
+          lineName: train.lineName,
+          tripLine: train.tripLine,
+          trainType: train.trainType,
+          direction: train.direction,
+          firstStationId: train.firstStationId,
+          lastStationId: train.lastStationId,
+        }),
+      });
+    }
+
+    // ---- Bus / intercity bus patterns (scope + StopUID keyed) --------------
+    const busPatternRefs: BusPatternRef[] = [];
+    const seenRouteKeys = new Set<string>();
+    for (const scope of routeScopes) {
+      const mode: 'bus' | 'intercity_bus' = scope === 'InterCity' ? 'intercity_bus' : 'bus';
+      const stopIdToUid = busStopIdIndex.get(scope);
+      for (const route of routeData[scope] || []) {
+        const direction = directionLabel(route.direction);
+        const nodeIds = resolveBusRouteStops(
+          route.stops,
+          aggregatedBus.stopUidToNode,
+          stopIdToUid,
+          scope
+        );
+        if (nodeIds.length < 2) continue;
+        const displayName = route.subRouteName || route.routeName;
+        const subKey = route.subRouteUid || normRoute(displayName);
+        const dedupeKey = `${scope}|${normRoute(route.routeName)}|${subKey}|${route.direction}|${nodeIds.join(',')}`;
+        if (seenRouteKeys.has(dedupeKey)) continue;
+        seenRouteKeys.add(dedupeKey);
+
+        const patternId = `${mode}:${scope}:${subKey}:${route.direction}:${patterns.length}`;
+        patterns.push({
+          id: patternId,
+          mode,
+          routeName: displayName,
+          direction,
+          stops: nodeIds.map((id, index) => ({ stopId: id, seq: index + 1 })),
+          estimatedHeadwayMin: ESTIMATED_HEADWAY_MIN[mode],
+          speedKmh: mode === 'bus' ? 18 : 45,
+          dwellSec: mode === 'bus' ? 30 : 20,
+        });
+        busPatternRefs.push({
+          patternId,
+          scope,
+          routeName: route.routeName,
+          subRouteUid: route.subRouteUid,
+          subRouteName: route.subRouteName,
+          direction,
+          nodeIds,
+        });
+      }
+    }
+
+    for (const scope of routeScopes) {
+      if (!failedRouteScopes.has(scope) && (routeData[scope] || []).length === 0) {
+        warnings.push(`${scope} 公車路線資料為空，本次未納入該來源的公車。`);
+      }
+    }
+
+    const busEta = mapBusEtaToPatterns({
+      records: busEtaRecords,
+      patterns: busPatternRefs,
+      stopUidToNode: aggregatedBus.stopUidToNode,
+      stopIdToUidByScope: busStopIdIndex,
+      nowMin: nowMinInDepartFrame,
+    });
+    Object.assign(realtimeDepartures, busEta.realtimeDepartures);
+    const blockedBoardings = busEta.blockedBoardings;
+    const blockedRouteLabels = new Set<string>();
+    for (const blocked of busEta.blockedPatterns) {
+      const label = `${blocked.routeName}（${blocked.direction}）${
+        blocked.status === 'no_service_today'
+          ? '今日無營運'
+          : blocked.status === 'not_departed'
+          ? '尚未發車'
+          : '末班車已過'
+      }`;
+      if (blockedRouteLabels.has(label)) continue;
+      blockedRouteLabels.add(label);
+      warnings.push(`公車/客運 ${label}，已自候選路線排除。`);
+    }
+
+    if (patterns.some((pattern) => pattern.estimatedHeadwayMin > 0)) {
+      warnings.push(ESTIMATED_HEADWAY_WARNING);
+    }
+
+    // ---- Two-hop pattern/node filtering ------------------------------------
+    const feederThsrStations = thsrStations.filter((s) =>
+      FEEDER_THSR_NAMES.includes(norm(s.name))
+    );
+    let filterDestination: { lat: number; lon: number } = destCoords || {
+      lat: origin.lat,
+      lon: origin.lon,
+    };
+    let extraSeedCenters: Array<{ lat: number; lon: number }> = [];
+    if (thsrTarget) {
+      const centers = feederThsrStations.length > 0 ? feederThsrStations : [thsrTarget];
+      filterDestination = { lat: centers[0].lat, lon: centers[0].lon };
+      extraSeedCenters = centers.slice(1).map((s) => ({ lat: s.lat, lon: s.lon }));
+    } else if (booked) {
+      filterDestination = { lat: booked.from.lat, lon: booked.from.lon };
+    }
+
+    const railStationsForFilter = [
+      ...metroStationMap.values(),
+      ...traStationMap.values(),
+      ...thsrStations.filter((s) => inBbox(s.lat, s.lon)),
+    ].map((s) => ({ lat: s.lat, lon: s.lon }));
+
+    // A first or last ride needs a stop in walking reach, so the seed radius
+    // is the straight-line reach of the walking limit.
+    const walkReachM = Math.ceil(maxWalkM / 1.35) + 1;
+    const filterResult = filterPatternsTwoHop({
+      patterns,
+      stops: Array.from(plannerStops.values()),
+      origin: { lat: origin.lat, lon: origin.lon },
+      destination: filterDestination,
+      railStations: railStationsForFilter,
+      seedRadiusM: walkReachM,
+      transferRadiusM: 400,
+      destinationRadiusM: walkReachM,
+      maxPatterns: DEFAULT_MAX_PATTERNS,
+      // The graph adds the origin and the destination to the data nodes.
+      maxNodes: DEFAULT_MAX_NODES - 2,
+      extraSeedCenters,
+      departMin,
+    });
+    warnings.push(...filterResult.warnings);
+
+    // One graph for every search of this request. The three THSR feeder
+    // stations change only the destination of the search.
+    const sharedPlanGraph = buildPlanGraph({
+      stops: filterResult.stops,
+      patterns: filterResult.patterns,
+      origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+      maxWalkM,
+      walkTimeOverrides,
+    });
+
+    let searchTruncated = false;
+    // Each search of this request (three THSR feeder stations, for example)
+    // uses the same work budget.
+    const searchBudget = { steps: 0 };
+    const planFeeder = (
+      destination: { lat: number; lon: number; name?: string },
+      maxRides?: number
+    ) => {
+      const planned = planItineraries({
+        stops: filterResult.stops,
+        patterns: filterResult.patterns,
+        origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+        destination,
+        departMin,
+        maxTransfers,
+        maxRides,
+        maxWalkM,
+        prefer,
+        realtimeDepartures,
+        nowMin: nowMinInDepartFrame,
+        blockedBoardings,
+        s2sMinutes,
+        walkTimeOverrides,
+        preparedGraph: sharedPlanGraph,
+        searchBudget,
+      });
+      if (planned.search_truncated && !searchTruncated) {
+        searchTruncated = true;
+        warnings.push('路網搜尋量超過上限，已提前停止；結果可能缺少部分可行方案。');
+      }
+      return planned;
+    };
+
+    // A search that stopped at its budget cannot tell no_route from no_service.
+    const failureReason = (reason: string | undefined): string =>
+      searchTruncated ? 'insufficient_data' : reason || 'no_route';
+
+    const noteItineraries = (itineraries: PlanItinerary[]) => {
+      if (itineraries.some((it) => it.legs.some((leg) => leg.grace))) {
+        warnings.push(
+          '首段即時 ETA 顯示車輛已在 1 分鐘內到站或離站（grace），可能趕不上該班車。'
+        );
+      }
+    };
+
+    let dataAsOf = new Date(nowMs).toISOString();
+    let latest = 0;
+    for (const candidate of dataAsOfCandidates) {
+      const ms = Date.parse(candidate);
+      if (Number.isFinite(ms) && ms > latest) {
+        latest = ms;
+        dataAsOf = new Date(ms).toISOString();
+      }
+    }
+
+    const baseResponse = () => ({
+      origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+      destination: destCoords
+        ? { lat: destCoords.lat, lon: destCoords.lon, name: destName }
+        : { name: destName },
+      depart_at: departAtIso,
+      data_as_of: dataAsOf,
+    });
+    const NO_SERVICE_WARNING = '目前時段查無可搭乘班次（可能已過末班、尚未發車或今日無服務）。';
+
+    // ---- Booked THSR: feeder to the booked origin station ------------------
+    if (booked) {
+      const train = await loadBookedTrain(booked.trainNo, booked.date, booked.from, booked.to);
+      if (!train) {
+        throw fail(
+          'insufficient_data',
+          `找不到已訂高鐵車次 ${booked.trainNo}（${booked.date} ${booked.from.name}→${booked.to.name}）`
+        );
+      }
+      // The THSR ride uses one ride of the transfer budget.
+      const feederResult = planFeeder(
+        { lat: booked.from.lat, lon: booked.from.lon, name: booked.from.name },
+        maxTransfers
+      );
+      const bookedDestination = { lat: booked.to.lat, lon: booked.to.lon, name: booked.to.name };
+      const check: Record<string, unknown> = {
+        train_no: String(train.train_no),
+        date: booked.date,
+        from_station: booked.from.name,
+        to_station: booked.to.name,
+        thsr_departure_time: train.departure_time,
+        thsr_arrival_time: train.arrival_time,
+        standard_seat_status: train.standard_seat_status,
+        business_seat_status: train.business_seat_status,
+        thsr_status_source: THSR_STATUS_SOURCE,
+      };
+      if (feederResult.itineraries.length === 0) {
+        check.feeder_arrival_time = null;
+        check.buffer_min = null;
+        check.risk_level = 'unknown';
+        check.suggested_action = '查無可行的北北基接駁方案，請自行預留前往高鐵站時間。';
+        const reason = failureReason(feederResult.reason);
+        return {
+          ...baseResponse(),
+          destination: bookedDestination,
+          itineraries: [],
+          reason,
+          warnings: [
+            ...warnings,
+            `查無可接駁到訂位上車站的方案（max_transfers=${maxTransfers} 已含高鐵段）。`,
+            ...(reason === 'no_service' ? [NO_SERVICE_WARNING] : []),
+          ],
+          booked_thsr_check: check,
+        };
+      }
+
+      // The check uses the feeder that arrives first.
+      const bestFeeder = feederResult.itineraries.reduce((a, b) =>
+        b.total_min < a.total_min ? b : a
+      );
+      const feederArrival = departMin + bestFeeder.total_min;
+      const bookedDayOffset = dayDiff(booked.date, departDate);
+      const anchoredTrain = {
+        ...train,
+        _depMin: train._depMin + bookedDayOffset * 1440,
+        _arrMin: train._arrMin + bookedDayOffset * 1440,
+      };
+      const assessment = assessBookedThsr(feederArrival, anchoredTrain._depMin);
+      const longEstimatedHeadway = bestFeeder.legs.some(
+        (leg) =>
+          leg.type === 'ride' &&
+          leg.time_source === 'estimated' &&
+          (leg.estimated_headway_min ?? 0) > 20
+      );
+      const adjustedAssessment = downgradeForUncertainWait(assessment, longEstimatedHeadway);
+      check.feeder_arrival_time = formatHHMM(feederArrival);
+      check.buffer_min = adjustedAssessment.buffer_min;
+      check.risk_level = adjustedAssessment.risk_level;
+      check.suggested_action = adjustedAssessment.suggested_action;
+      if (longEstimatedHeadway) {
+        warnings.push('接駁等待為班距估算（估計班距超過 20 分），實際候車時間不確定，風險已下調。');
+      }
+      if (bookedDayOffset !== 0) {
+        warnings.push('訂位日期與出發日期不同，buffer 與總行程已按日期差計算。');
+      }
+      warnings.push('高鐵段採表定時刻與餘位，非逐車次即時誤點。');
+      warnings.push('轉乘次數已計入高鐵段（接駁段有搭乘時，高鐵算一次轉乘）。');
+
+      // A feeder that arrives less than 10 minutes before the train is not
+      // combined with it, so no itinerary goes back in time.
+      const itineraries = feederResult.itineraries
+        .map((feeder) => combineWithThsr(feeder, booked!.from, booked!.to, anchoredTrain))
+        .filter((itinerary): itinerary is PlanItinerary => itinerary !== null);
+      if (itineraries.length > 0) {
+        if (adjustedAssessment.buffer_min > MAX_SCHEDULED_WAIT_MIN) {
+          warnings.push(
+            `依此出發時間，抵達高鐵站後需等候約 ${adjustedAssessment.buffer_min} 分鐘才發車，可延後出發。`
+          );
+        }
+        noteItineraries(itineraries);
+        return {
+          ...baseResponse(),
+          destination: bookedDestination,
+          itineraries,
+          warnings,
+          booked_thsr_check: check,
+        };
+      }
+
+      let alternatives: any[] = [];
+      const arrivalOnBookedDate = feederArrival - bookedDayOffset * 1440;
+      try {
+        // A feeder that arrives after the booked date has no later train on it.
+        const rail =
+          arrivalOnBookedDate < 1440
+            ? await this.queryRail({
+                system: 'thsr',
+                origin: booked.from.name,
+                destination: booked.to.name,
+                date: booked.date,
+                timeAfter: formatHHMM(Math.max(0, arrivalOnBookedDate)),
+              })
+            : { trains: [] };
+        const bookedNo = String(train.train_no).trim().padStart(4, '0');
+        alternatives = (Array.isArray((rail as any)?.trains) ? (rail as any).trains : [])
+          .filter((t: any) => String(t.train_no ?? '').trim().padStart(4, '0') !== bookedNo)
+          .filter((t: any) => {
+            const dep = parseClock(t.departure_time);
+            return (
+              dep !== undefined &&
+              thsrConnectionWait(feederArrival, dep + bookedDayOffset * 1440) !== null
+            );
+          })
+          .slice(0, 3)
+          .map((t: any) => ({
+            train_no: String(t.train_no ?? ''),
+            departure_time: t.departure_time,
+            arrival_time: t.arrival_time,
+            standard_seat_status: t.standard_seat_status,
+            business_seat_status: t.business_seat_status,
+          }));
+      } catch {
+        warnings.push('高鐵其他班次查詢失敗，請自行查詢改搭班次。');
+      }
+      const alternativeText =
+        alternatives.length > 0
+          ? `接駁抵達後可銜接的其他班次：${alternatives
+              .map((t) => `${t.train_no}（${t.departure_time}）`)
+              .join('、')}`
+          : '當日查無接駁抵達後可銜接的其他班次';
+      const missed = adjustedAssessment.buffer_min < 0;
+      check.risk_level = 'at_risk';
+      check.suggested_action = missed
+        ? `接駁抵達時已錯過已訂班次，建議改搭其他班次；${alternativeText}。`
+        : `接駁抵達時間距高鐵開車不足 ${THSR_MIN_TRANSFER_MIN} 分鐘，無法安全銜接；${alternativeText}。`;
+      if (alternatives.length > 0) check.alternative_trains = alternatives;
+      warnings.push(
+        missed
+          ? '接駁抵達時間晚於已訂高鐵開車時間，未提供高鐵行程；itineraries 只列接駁段。'
+          : `接駁抵達時間距高鐵開車不足 ${THSR_MIN_TRANSFER_MIN} 分鐘，未提供高鐵行程；itineraries 只列接駁段。`
+      );
+      noteItineraries(feederResult.itineraries);
+      return {
+        ...baseResponse(),
+        destination: bookedDestination,
+        itineraries: feederResult.itineraries,
+        warnings,
+        booked_thsr_check: check,
+      };
+    }
+
+    // ---- THSR destination: feeder to a north station + HSR train -----------
+    if (thsrTarget) {
+      const target = thsrTarget;
+      type Combo = { itinerary: PlanItinerary; station: TransitStation; trainNo: string };
+      const combos: Combo[] = [];
+      let anyFeeder = false;
+      let feederNoService = false;
+      let thsrAttempted = 0;
+      let thsrSucceeded = 0;
+
+      for (const station of feederThsrStations) {
+        // The THSR ride uses one ride of the transfer budget.
+        const feederResult = planFeeder(
+          { lat: station.lat, lon: station.lon, name: station.name },
+          maxTransfers
+        );
+        if (feederResult.itineraries.length === 0) {
+          if (feederResult.reason === 'no_service') feederNoService = true;
+          continue;
+        }
+        anyFeeder = true;
+        const firstArrival = Math.min(
+          ...feederResult.itineraries.map((feeder) => departMin + feeder.total_min)
+        );
+        // A feeder that arrives after midnight has no train on departDate.
+        if (firstArrival >= 1440) continue;
+        let trains: Array<{ _depMin: number; _arrMin: number; train_no: string }> = [];
+        thsrAttempted += 1;
+        try {
+          const rail = await this.queryRail({
+            system: 'thsr',
+            origin: station.name,
+            destination: target.name,
+            date: departDate,
+            timeAfter: formatHHMM(firstArrival),
+          });
+          trains = (Array.isArray((rail as any)?.trains) ? (rail as any).trains : [])
+            .map((t: any) => {
+              const dep = parseClock(t.departure_time);
+              const arr = parseClock(t.arrival_time);
+              if (dep === undefined || arr === undefined) return null;
+              return { ...t, _depMin: dep, _arrMin: arr < dep ? arr + 1440 : arr };
+            })
+            .filter(Boolean);
+          thsrSucceeded += 1;
+        } catch {
+          warnings.push(`高鐵 ${station.name} 站班次查詢失敗，未納入由該站出發的方案。`);
+          continue;
+        }
+        for (const feeder of feederResult.itineraries) {
+          const train = pickThsrTrain(departMin + feeder.total_min, trains);
+          if (!train) continue;
+          const itinerary = combineWithThsr(feeder, station, target, train, MAX_SCHEDULED_WAIT_MIN);
+          if (itinerary) combos.push({ itinerary, station, trainNo: String(train.train_no) });
+        }
+      }
+
+      const thsrDestination = { lat: target.lat, lon: target.lon, name: target.name };
+      if (combos.length === 0) {
+        if (thsrAttempted > 0 && thsrSucceeded === 0) {
+          throw fail('upstream_error', 'THSR timetable query failed');
+        }
+        // Feeders exist but no train is in reach: that is no_service.
+        const reason = failureReason(anyFeeder || feederNoService ? 'no_service' : 'no_route');
+        return {
+          ...baseResponse(),
+          destination: thsrDestination,
+          itineraries: [],
+          reason,
+          warnings: [
+            ...warnings,
+            anyFeeder
+              ? `接駁抵達後 ${THSR_MIN_TRANSFER_MIN}–${MAX_SCHEDULED_WAIT_MIN} 分鐘內查無可搭的高鐵班次（可能已過末班）。`
+              : `查無可從北北基接駁到南港/台北/板橋高鐵站的方案（max_transfers=${maxTransfers} 已含高鐵段）。`,
+            '高鐵段採表定時刻與餘位，非逐車次即時誤點；目的地端僅規劃至高鐵站。',
+          ],
+        };
+      }
+
+      combos.sort((a, b) =>
+        prefer === 'fewest_transfers'
+          ? a.itinerary.transfers - b.itinerary.transfers ||
+            a.itinerary.total_min - b.itinerary.total_min
+          : a.itinerary.total_min - b.itinerary.total_min ||
+            a.itinerary.transfers - b.itinerary.transfers
+      );
+      const itineraries: PlanItinerary[] = [];
+      const seen = new Set<string>();
+      for (const combo of combos) {
+        const key = `${combo.station.id}|${combo.trainNo}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        itineraries.push(combo.itinerary);
+        if (itineraries.length >= 3) break;
+      }
+      warnings.push(
+        '高鐵段採表定時刻與餘位，非逐車次即時誤點；目的地端僅規劃至高鐵站，未含站外接駁。'
+      );
+      warnings.push('轉乘次數已計入高鐵段（接駁段有搭乘時，高鐵算一次轉乘）。');
+      const thsrWaits = itineraries.map((it) => it.legs[it.legs.length - 1].wait_min ?? 0);
+      if (thsrWaits.some((wait) => wait < 20)) {
+        warnings.push('部分方案抵達高鐵站後轉乘時間少於 20 分鐘，請預留進站與候車時間。');
+      }
+      noteItineraries(itineraries);
+      return {
+        ...baseResponse(),
+        destination: thsrDestination,
+        itineraries,
+        warnings,
+      };
+    }
+
+    // ---- Ordinary north-Taiwan planning ------------------------------------
+    const result = planFeeder(destCoords!);
+    if (result.itineraries.length === 0) {
+      const reason = failureReason(result.reason);
+      return {
+        ...baseResponse(),
+        itineraries: [],
+        reason,
+        warnings: reason === 'no_service' ? [...warnings, NO_SERVICE_WARNING] : warnings,
+      };
+    }
+    noteItineraries(result.itineraries);
+    return {
+      ...baseResponse(),
+      itineraries: result.itineraries,
+      warnings,
     };
   }
 }
