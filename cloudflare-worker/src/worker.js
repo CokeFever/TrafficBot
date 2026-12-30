@@ -219,6 +219,7 @@ function renderTrafficPortalHtml() {
       <div class="tool"><strong>find_bikeshare</strong><p>YouBike 2.0 即時可借車輛（含電輔車）與空柱數，方便停遠轉乘。</p></div>
       <div class="tool"><strong>query_traffic</strong><p>市區道路 VD 車速、壅塞狀態與 CMS 資訊看板訊息。</p></div>
       <div class="tool"><strong>query_freeway</strong><p>國道 1/3/5 號即時車速、壅塞路段與高公局事件公告。</p></div>
+      <div class="tool"><strong>query_bus</strong><p>全台公車即時預估到站時間（依路線、站名或附近站牌）。</p></div>
     </div>
   </div>
 

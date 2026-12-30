@@ -173,6 +173,7 @@ Deno.serve(async (req) => {
 • find_bikeshare：${countTool('find_bikeshare')} 次
 • query_traffic：${countTool('query_traffic')} 次
 • query_freeway：${countTool('query_freeway')} 次
+• query_bus：${countTool('query_bus')} 次
 
 🛡️ 配額與快取狀態：
 • 昨日匿名試用實打 TDX：${trialUpstreamHits}/80 次（${trialIpCount} 個來源 IP）

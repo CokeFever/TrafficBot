@@ -2057,4 +2057,221 @@ export class TdxApiClient {
       total_sections_checked: sections.length,
     };
   }
+
+  /**
+   * Query real-time Taiwan bus arrival times (ETA) by route name, stop name, or coordinates.
+   * Uses TDX Basic v2 Bus APIs (works on Free Basic Member tier).
+   */
+  async queryBusEta(params: {
+    city?: string;
+    routeName?: string;
+    stopName?: string;
+    latitude?: number;
+    longitude?: number;
+    radius?: number;
+  }): Promise<{
+    city: string;
+    mode: 'route' | 'stop' | 'nearby';
+    arrivals: Array<{
+      route_name: string;
+      stop_name: string;
+      direction: 'outbound' | 'inbound' | 'loop' | 'unknown';
+      stop_status: string;
+      estimate_minutes?: number;
+      estimate_seconds?: number;
+      plate_numb?: string;
+      distance_m?: number;
+      update_time?: string;
+    }>;
+    nearby_stops?: Array<{
+      name: string;
+      distance_m: number;
+      latitude: number;
+      longitude: number;
+    }>;
+  }> {
+    const ALLOWED_CITIES = new Set([
+      'Taipei', 'NewTaipei', 'Taoyuan', 'Taichung', 'Tainan', 'Kaohsiung',
+      'Keelung', 'Hsinchu', 'HsinchuCounty', 'MiaoliCounty', 'ChanghuaCounty',
+      'NantouCounty', 'YunlinCounty', 'Chiayi', 'ChiayiCounty', 'PingtungCounty',
+      'YilanCounty', 'HualienCounty', 'TaitungCounty', 'KinmenCounty',
+      'PenghuCounty', 'LienchiangCounty',
+    ]);
+
+    let city = params.city || 'Taipei';
+    if (params.latitude !== undefined && params.longitude !== undefined && !params.city) {
+      city = this.getCityFromCoordinates(params.latitude, params.longitude) || 'Taipei';
+    }
+    if (!ALLOWED_CITIES.has(city)) {
+      throw new Error(`Unsupported city code: ${city}`);
+    }
+
+    const token = await this.getAccessToken();
+    const statusMap: Record<number, string> = {
+      0: 'normal',
+      1: 'not_started',
+      2: 'traffic_control_skip',
+      3: 'last_bus_passed',
+      4: 'no_service_today',
+    };
+    const dirMap: Record<number, 'outbound' | 'inbound' | 'loop' | 'unknown'> = {
+      0: 'outbound',
+      1: 'inbound',
+      2: 'loop',
+    };
+
+    const mapEtaItem = (item: any, dist?: number) => {
+      const estSec = typeof item.EstimateTime === 'number' ? item.EstimateTime : undefined;
+      return {
+        route_name: item.RouteName?.Zh_tw || item.RouteName?.En || '',
+        stop_name: item.StopName?.Zh_tw || item.StopName?.En || '',
+        direction: dirMap[item.Direction] || 'unknown',
+        stop_status: statusMap[item.StopStatus ?? 0] || 'normal',
+        estimate_minutes: estSec !== undefined ? Math.max(0, Math.round(estSec / 60)) : undefined,
+        estimate_seconds: estSec,
+        plate_numb: item.PlateNumb || undefined,
+        distance_m: dist,
+        update_time: item.UpdateTime || item.SrcUpdateTime || undefined,
+      };
+    };
+
+    // Case 1: Route name provided -> query single route ETA directly (fast & lightweight)
+    if (params.routeName && params.routeName.trim()) {
+      const routeQuery = params.routeName.trim();
+      const cacheKey = `bus:eta:route:${city}:${routeQuery}`;
+      const { data: rawEtas } = await withTdxCache(cacheKey, 30, async () => {
+        const url = `https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/${city}/${encodeURIComponent(
+          routeQuery
+        )}?$format=JSON`;
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        if (!res.ok) {
+          console.warn(`Bus ETA route API failed (${city}/${routeQuery}): ${res.status}`);
+          return [] as any[];
+        }
+        const json = await res.json();
+        return Array.isArray(json) ? json : [];
+      });
+
+      const stopFilter = params.stopName?.trim().toLowerCase();
+      const mapped = (Array.isArray(rawEtas) ? rawEtas : [])
+        .filter((item: any) => {
+          if (!stopFilter) return true;
+          const sn = (item.StopName?.Zh_tw || '').toLowerCase();
+          return sn.includes(stopFilter);
+        })
+        .map((item: any) => mapEtaItem(item))
+        .sort((a, b) => (a.estimate_seconds ?? 999999) - (b.estimate_seconds ?? 999999))
+        .slice(0, 40);
+
+      return { city, mode: 'route', arrivals: mapped };
+    }
+
+    // Case 2: Nearby coordinates or stopName -> resolve stops from 24h cached Stop list, then OData filter ETA
+    const stopList = (
+      await withTdxCache(`bus:stops:${city}`, 86400, async () => {
+        const res = await fetch(
+          `https://tdx.transportdata.tw/api/basic/v2/Bus/Stop/City/${city}?$select=StopID,StopName,StopPosition&$format=JSON`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) {
+          console.warn(`Bus Stop City/${city} failed: ${res.status}`);
+          return [] as Array<{ id: string; name: string; lat: number; lon: number }>;
+        }
+        const json = await res.json();
+        const arr = Array.isArray(json) ? json : [];
+        return arr
+          .map((s: any) => ({
+            id: String(s.StopID || ''),
+            name: String(s.StopName?.Zh_tw || ''),
+            lat: Number(s.StopPosition?.PositionLat || 0),
+            lon: Number(s.StopPosition?.PositionLon || 0),
+          }))
+          .filter((s: any) => s.name && s.lat && s.lon);
+      })
+    ).data;
+
+    let candidateStops: Array<{ name: string; distance_m: number; latitude: number; longitude: number }> = [];
+    const radius = params.radius ?? 500;
+
+    if (params.latitude !== undefined && params.longitude !== undefined) {
+      const byName = new Map<string, { name: string; distance_m: number; latitude: number; longitude: number }>();
+      for (const s of stopList) {
+        const d = Math.round(this.calculateDistance(params.latitude, params.longitude, s.lat, s.lon));
+        if (d <= radius) {
+          const prev = byName.get(s.name);
+          if (!prev || d < prev.distance_m) {
+            byName.set(s.name, { name: s.name, distance_m: d, latitude: s.lat, longitude: s.lon });
+          }
+        }
+      }
+      candidateStops = Array.from(byName.values())
+        .sort((a, b) => a.distance_m - b.distance_m)
+        .slice(0, 5);
+    } else if (params.stopName && params.stopName.trim()) {
+      const kw = params.stopName.trim().toLowerCase();
+      const byName = new Map<string, { name: string; distance_m: number; latitude: number; longitude: number }>();
+      for (const s of stopList) {
+        if (s.name.toLowerCase().includes(kw) && !byName.has(s.name)) {
+          byName.set(s.name, { name: s.name, distance_m: 0, latitude: s.lat, longitude: s.lon });
+        }
+      }
+      candidateStops = Array.from(byName.values())
+        .sort((a, b) => a.name.length - b.name.length)
+        .slice(0, 3);
+    }
+
+    if (candidateStops.length === 0) {
+      return {
+        city,
+        mode: params.latitude !== undefined ? 'nearby' : 'stop',
+        arrivals: [],
+        nearby_stops: [],
+      };
+    }
+
+    // Query ETA for up to 3 closest/best-matching stop names via OData $filter
+    const targetNames = candidateStops.slice(0, 3).map((s) => s.name);
+    const distMap = new Map(candidateStops.map((s) => [s.name, s.distance_m]));
+    const filterExpr = targetNames
+      .map((n) => `StopName/Zh_tw eq '${n.replace(/'/g, "''")}'`)
+      .join(' or ');
+
+    const { data: stopEtas } = await withTdxCache(
+      `bus:eta:stops:${city}:${targetNames.join('|')}`,
+      30,
+      async () => {
+        const url = `https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/${city}?$filter=${encodeURIComponent(
+          filterExpr
+        )}&$format=JSON`;
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        if (!res.ok) {
+          console.warn(`Bus ETA stops filter failed (${city}): ${res.status}`);
+          return [] as any[];
+        }
+        const json = await res.json();
+        return Array.isArray(json) ? json : [];
+      }
+    );
+
+    const arrivals = (Array.isArray(stopEtas) ? stopEtas : [])
+      .map((item: any) => {
+        const sn = item.StopName?.Zh_tw || '';
+        return mapEtaItem(item, distMap.get(sn));
+      })
+      .sort((a, b) => {
+        // Prioritize buses that are actively running (normal) and arriving soonest
+        const aActive = a.stop_status === 'normal' && a.estimate_seconds !== undefined ? 0 : 1;
+        const bActive = b.stop_status === 'normal' && b.estimate_seconds !== undefined ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        return (a.estimate_seconds ?? 999999) - (b.estimate_seconds ?? 999999);
+      })
+      .slice(0, 40);
+
+    return {
+      city,
+      mode: params.latitude !== undefined ? 'nearby' : 'stop',
+      nearby_stops: candidateStops,
+      arrivals,
+    };
+  }
 }

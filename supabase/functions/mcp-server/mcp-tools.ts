@@ -603,6 +603,104 @@ export function registerTools(mcp: any): void {
   });
 
   // -------------------------------------------------------------------------
+  // 6. query_bus
+  // -------------------------------------------------------------------------
+  mcp.tool('query_bus', {
+    description:
+      'Query REAL-TIME Taiwan city bus arrival times (ETA) via official TDX APIs. ' +
+      'Supports querying by route_name (e.g. "299", "忠孝幹線"), by stop_name (e.g. "台北小巨蛋"), ' +
+      'or by location ("lat,lon", POI name, Google/Apple Maps link) to find nearby bus stops and arriving buses.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        route_name: {
+          type: 'string',
+          description: 'Bus route name (e.g. "299", "307", "紅30", "藍1"). Optional if location or stop_name is given.',
+        },
+        stop_name: {
+          type: 'string',
+          description: 'Bus stop name keyword (e.g. "台北小巨蛋", "台北車站"). Can be used alone or to filter a route.',
+        },
+        location: {
+          type: 'string',
+          description: 'Optional location ("lat,lon", POI, address, or Maps link) to find nearby bus stops.',
+        },
+        city: {
+          type: 'string',
+          description: 'TDX city code (e.g. "Taipei", "NewTaipei", "Taichung", "Kaohsiung"). Defaults to "Taipei" (or inferred from location).',
+        },
+        radius: {
+          type: 'number',
+          description: 'Search radius in meters when location is given (100 to 1500). Defaults to 500.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    // deno-lint-ignore no-explicit-any
+    handler: async (args: any, ctx?: any) => {
+      return await executeWithTrialTracking(ctx, 'query_bus', async (client) => {
+        const routeName = args?.route_name ? String(args.route_name).trim() : undefined;
+        const stopName = args?.stop_name ? String(args.stop_name).trim() : undefined;
+        const location = args?.location ? String(args.location).trim() : undefined;
+        const city = args?.city ? String(args.city).trim() : undefined;
+        const radius = Math.min(1500, normalizeRadius(args?.radius, 500));
+
+        if (!routeName && !stopName && !location) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'At least one of route_name, stop_name, or location is required',
+            },
+          };
+        }
+
+        let latitude: number | undefined;
+        let longitude: number | undefined;
+        let resolvedName: string | undefined;
+
+        if (location) {
+          const resolved = await resolveLocation(location);
+          if (!resolved) {
+            return { ok: false, errorPayload: { error: 'Could not resolve location', location } };
+          }
+          latitude = resolved.latitude;
+          longitude = resolved.longitude;
+          resolvedName = resolved.resolvedName;
+        }
+
+        try {
+          const busData = await client.queryBusEta({
+            city,
+            routeName,
+            stopName,
+            latitude,
+            longitude,
+            radius,
+          });
+          return {
+            ok: true,
+            payload: {
+              query_location:
+                latitude !== undefined
+                  ? { latitude, longitude, resolved_name: resolvedName }
+                  : undefined,
+              ...busData,
+            },
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Bus query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
+    },
+  });
+
+  // -------------------------------------------------------------------------
   // Resource: coverage guide
   // -------------------------------------------------------------------------
   if (typeof mcp.resource === 'function') {
