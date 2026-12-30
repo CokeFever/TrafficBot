@@ -607,9 +607,9 @@ export function registerTools(mcp: any): void {
   // -------------------------------------------------------------------------
   mcp.tool('query_bus', {
     description:
-      'Query REAL-TIME Taiwan city bus arrival times (ETA) via official TDX APIs. ' +
-      'Supports querying by route_name (e.g. "299", "忠孝幹線"), by stop_name (e.g. "台北小巨蛋"), ' +
-      'or by location ("lat,lon", POI name, Google/Apple Maps link) to find nearby bus stops and arriving buses.',
+      'Query REAL-TIME Taiwan city bus & intercity/highway coach arrival times (ETA) via official TDX APIs. ' +
+      'Supports city buses (e.g. "299", "307", "忠孝幹線") AND 4-digit highway/intercity buses (e.g. "9026", "1815"), ' +
+      'querying by route_name, stop_name (e.g. "台北小巨蛋"), or location ("lat,lon", POI, Google/Apple Maps link).',
     inputSchema: {
       type: 'object',
       properties: {

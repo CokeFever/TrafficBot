@@ -2135,22 +2135,51 @@ export class TdxApiClient {
       };
     };
 
-    // Case 1: Route name provided -> query single route ETA directly (fast & lightweight)
+    // Case 1: Route name provided -> query City or InterCity (4-digit highway/intercity routes like 9026, 1815)
     if (params.routeName && params.routeName.trim()) {
       const routeQuery = params.routeName.trim();
-      const cacheKey = `bus:eta:route:${city}:${routeQuery}`;
-      const { data: rawEtas } = await withTdxCache(cacheKey, 30, async () => {
-        const url = `https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/${city}/${encodeURIComponent(
-          routeQuery
-        )}?$format=JSON`;
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-        if (!res.ok) {
-          console.warn(`Bus ETA route API failed (${city}/${routeQuery}): ${res.status}`);
-          return [] as any[];
+      const isLikelyInterCity = /^\d{4}/.test(routeQuery);
+
+      const fetchRouteEta = async (scope: 'city' | 'intercity') => {
+        const cacheKey =
+          scope === 'intercity'
+            ? `bus:eta:intercity:${routeQuery}`
+            : `bus:eta:route:${city}:${routeQuery}`;
+        const url =
+          scope === 'intercity'
+            ? `https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/InterCity/${encodeURIComponent(
+                routeQuery
+              )}?$format=JSON`
+            : `https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/${city}/${encodeURIComponent(
+                routeQuery
+              )}?$format=JSON`;
+        return (
+          await withTdxCache(cacheKey, 30, async () => {
+            const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+            if (!res.ok) {
+              console.warn(`Bus ETA ${scope} API failed (${routeQuery}): ${res.status}`);
+              return [] as any[];
+            }
+            const json = await res.json();
+            return Array.isArray(json) ? json : [];
+          })
+        ).data;
+      };
+
+      const primaryScope: 'city' | 'intercity' =
+        isLikelyInterCity && !params.city ? 'intercity' : 'city';
+      let rawEtas = await fetchRouteEta(primaryScope);
+      let resolvedCity = primaryScope === 'intercity' ? 'InterCity' : city;
+
+      if ((!Array.isArray(rawEtas) || rawEtas.length === 0) && !params.city) {
+        const secondaryScope: 'city' | 'intercity' =
+          primaryScope === 'intercity' ? 'city' : 'intercity';
+        const fallbackEtas = await fetchRouteEta(secondaryScope);
+        if (Array.isArray(fallbackEtas) && fallbackEtas.length > 0) {
+          rawEtas = fallbackEtas;
+          resolvedCity = secondaryScope === 'intercity' ? 'InterCity' : city;
         }
-        const json = await res.json();
-        return Array.isArray(json) ? json : [];
-      });
+      }
 
       const normTai = (s: string) => s.replace(/台/g, '臺').toLowerCase();
       const stopFilter = params.stopName ? normTai(params.stopName.trim()) : '';
@@ -2164,7 +2193,7 @@ export class TdxApiClient {
         .sort((a, b) => (a.estimate_seconds ?? 999999) - (b.estimate_seconds ?? 999999))
         .slice(0, 40);
 
-      return { city, mode: 'route', arrivals: mapped };
+      return { city: resolvedCity, mode: 'route', arrivals: mapped };
     }
 
     // Case 2: Nearby coordinates or stopName -> resolve stops from 24h cached Stop list, then OData filter ETA
