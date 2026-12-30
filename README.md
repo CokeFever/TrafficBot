@@ -19,11 +19,11 @@
 
 | 工具 / 資源名稱 | 說明 |
 |---|---|
-| `find_parking` | 查詢周邊路外停車場與路邊停車格（預設半徑 1000m，支援 `100~3000m`、`only_available`、`require_ev_charging`、`sort_by`）。回傳即時空位、使用率、充電樁／身障／婦幼／重機格位、解析後時薪與限高、支付方式、資料更新時間及 Google / Apple Maps 導航連結。 |
-| `check_parking_lot` | 依場站名稱關鍵字或 TDX `CarParkID` 精準查詢單一停車場即時餘位、地址、費率與座標。 |
-| `find_bikeshare` | 查詢附近 YouBike 2.0 / 公共自行車站點即時可借車輛（含電輔車）與空柱數，方便停遠轉乘。 |
-| `query_traffic` | 查詢方圓內市區道路 VD 車速、壅塞狀態與 CMS 資訊看板訊息。 |
-| `query_freeway` | 查詢國道 1 / 3 / 5 號等即時車速、壅塞路段與高公局 CMS 施工／事件公告（支援國道名稱與交流道關鍵字篩選）。 |
+| `query_parking` | 整合周邊停車場與單一場站精準查詢（支援地點搜尋、預設半徑 1000m、`only_available`、`require_ev_charging`、`sort_by`，或指定 `lot_name_or_id`）。回傳即時空位、使用率、充電樁／身障／婦幼／重機格位、費率限高、更新時間與導航連結。 |
+| `query_youbike` | 查詢附近 YouBike 2.0 / 公共自行車站點即時可借車輛（含電輔車）與空柱數，方便停遠轉乘。 |
+| `query_bus` | 查詢全台市區公車與公路客運（如 9026）即時預估到站時間、發車狀態與附近站牌。 |
+| `query_traffic` | 整合市區道路（VD 車速與 CMS 看板）、國道（1/3/5 號等即時車速與高公局公告）及省道／快速道路即時路況。 |
+| `query_rail` | 整合台灣高鐵（時刻表與即時餘位）、台鐵（車站即時電子看板與誤點資訊）及捷運（北捷／機捷／中捷／高捷／輕軌即時到站）。 |
 | `trafficbot://coverage` | MCP Resource：提供全台 22 縣市即時／靜態資料覆蓋說明。 |
 
 ---
@@ -46,7 +46,9 @@
 |---|---|---|
 | 路外停車場 / 路邊停車格 | TDX OffStreet / OnStreet API + 台北市 TCMSV 靜態資料 | 靜態 24h / 即時 60s |
 | YouBike 2.0 | TDX Basic Bike Station & Availability City API | 站點 24h / 即時 60s |
-| 市區路況 / 國道即時路況 | TDX Basic VD / CMS / Freeway Live & Section API | 設備與路段 24h / 即時 60s |
+| 市區路況 / 國道與省道即時路況 | TDX Basic VD / CMS / Freeway & Highway Live API | 設備與路段 24h / 即時 60s |
+| 公車與客運即時動態 | TDX City Bus & InterCity Bus EstimatedTimeOfArrival API | 站點路線 24h / 即時 30s |
+| 雙鐵與捷運即時動態 | TDX THSR / TRA v3 / Metro LiveBoard & Timetable API | 車站 24h / 時刻 6h / 即時 30~60s |
 | 地標與短網址解析 | Google Maps Preview + Apple Maps URL 解析 + Nominatim 備援 | 24h |
 | TDX OAuth Access Token | TDX Identity Endpoint | 最長 4 小時 |
 

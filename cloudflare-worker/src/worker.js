@@ -214,12 +214,11 @@ function renderTrafficPortalHtml() {
   <div class="card">
     <h2>2. 提供的 AI Agent 工具（Tools）</h2>
     <div class="tools">
-      <div class="tool"><strong>find_parking</strong><p>即時路外/路邊空位、充電樁、限高、費率、更新時間與多條件排序。</p></div>
-      <div class="tool"><strong>check_parking_lot</strong><p>依場站名稱或 ID 精準查詢單一停車場即時餘位。</p></div>
-      <div class="tool"><strong>find_bikeshare</strong><p>YouBike 2.0 即時可借車輛（含電輔車）與空柱數，方便停遠轉乘。</p></div>
-      <div class="tool"><strong>query_traffic</strong><p>市區道路 VD 車速、壅塞狀態與 CMS 資訊看板訊息。</p></div>
-      <div class="tool"><strong>query_freeway</strong><p>國道 1/3/5 號即時車速、壅塞路段與高公局事件公告。</p></div>
-      <div class="tool"><strong>query_bus</strong><p>全台公車即時預估到站時間（依路線、站名或附近站牌）。</p></div>
+      <div class="tool"><strong>query_parking</strong><p>整合周邊搜尋與指定場站查詢：即時空位、充電樁、限高、費率與多條件排序。</p></div>
+      <div class="tool"><strong>query_youbike</strong><p>YouBike 2.0 即時可借車輛（含電輔車）與空柱數，支援地點與站名查詢。</p></div>
+      <div class="tool"><strong>query_bus</strong><p>全台市區公車與公路客運（如 9026）即時預估到站時間與站牌查詢。</p></div>
+      <div class="tool"><strong>query_traffic</strong><p>整合市區道路、國道（1/3/5 號等）與省道／快速道路即時車速與事件公告。</p></div>
+      <div class="tool"><strong>query_rail</strong><p>雙鐵與捷運整合查詢：高鐵時刻與餘位、台鐵即時動態誤點、北桃中高雄捷運到站。</p></div>
     </div>
   </div>
 

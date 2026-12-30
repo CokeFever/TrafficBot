@@ -2304,4 +2304,377 @@ export class TdxApiClient {
       arrivals,
     };
   }
+
+  /**
+   * Query Provincial Highway / Expressway (省道與快速道路) live traffic & CMS alerts.
+   */
+  async queryHighwayTraffic(params: {
+    highwayName?: string;
+    scope?: 'freeway' | 'provincial' | 'all';
+  }): Promise<{
+    scope: string;
+    filter: string;
+    freeway?: Awaited<ReturnType<TdxApiClient['queryFreewayTraffic']>>;
+    provincial_highway?: {
+      congested_sections: Array<{
+        section_id: string;
+        section_name: string;
+        road_name: string;
+        travel_speed_kmh: number;
+        congestion_level: string;
+        update_time?: string;
+      }>;
+      cms_alerts: Array<{
+        cms_id: string;
+        road_name: string;
+        message: string;
+        message_type: number;
+      }>;
+      total_sections_checked: number;
+    };
+  }> {
+    const scope = params.scope || 'all';
+    const filter = params.highwayName?.trim() || undefined;
+    const out: {
+      scope: string;
+      filter: string;
+      freeway?: Awaited<ReturnType<TdxApiClient['queryFreewayTraffic']>>;
+      provincial_highway?: any;
+    } = {
+      scope,
+      filter: filter || 'all_congested',
+    };
+
+    if (scope === 'freeway' || scope === 'all') {
+      out.freeway = await this.queryFreewayTraffic(filter);
+    }
+
+    if (scope === 'provincial' || scope === 'all') {
+      const token = await this.getAccessToken();
+      const [sectionMap, liveList, cmsList] = await Promise.all([
+        withTdxCache('highway:sections', 86400, async () => {
+          const res = await fetch(
+            'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Section/Highway?$format=JSON',
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return {} as Record<string, any>;
+          const json = await res.json();
+          const list = Array.isArray(json) ? json : json.Sections || Object.values(json).find(Array.isArray) || [];
+          const map: Record<string, any> = {};
+          const toText = (v: any) => (typeof v === 'string' ? v : v?.Zh_tw || v?.En || '');
+          for (const s of list) {
+            if (s.SectionID) {
+              map[s.SectionID] = {
+                name: toText(s.SectionName) || toText(s.RoadSection) || s.SectionID,
+                road: toText(s.RoadName),
+              };
+            }
+          }
+          return map;
+        }).then((r) => r.data),
+        withTdxCache('highway:live', 60, async () => {
+          const res = await fetch(
+            'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/Highway?$format=JSON',
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return [] as any[];
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.LiveTraffics || [];
+        }).then((r) => r.data),
+        withTdxCache('highway:cms', 60, async () => {
+          const res = await fetch(
+            'https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/CMS/Highway?$format=JSON',
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return [] as any[];
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.CMSLives || [];
+        }).then((r) => r.data),
+      ]);
+
+      const norm = (s: string) => s.replace(/台/g, '臺').toLowerCase();
+      const filterNorm = filter ? norm(filter) : '';
+
+      const sections = (Array.isArray(liveList) ? liveList : [])
+        .map((item: any) => {
+          const meta = sectionMap[item.SectionID] || {};
+          const speed = Number(item.TravelSpeed ?? -1);
+          const lvl = Number(item.CongestionLevel ?? 1);
+          return {
+            section_id: item.SectionID,
+            section_name: meta.name || item.SectionID,
+            road_name: meta.road || '',
+            travel_speed_kmh: speed,
+            congestion_level: lvl >= 4 ? 'congested' : lvl === 3 ? 'slow' : lvl === 2 ? 'moderate' : 'smooth',
+            congestion_level_code: lvl,
+            update_time: item.DataCollectTime,
+          };
+        })
+        .filter((s: any) => {
+          if (!filterNorm) return true;
+          return norm(s.road_name).includes(filterNorm) || norm(s.section_name).includes(filterNorm);
+        });
+
+      const congested = sections
+        .filter((s: any) => (filterNorm ? true : s.congestion_level_code >= 3 || (s.travel_speed_kmh > 0 && s.travel_speed_kmh < 45)))
+        .sort((a: any, b: any) => a.travel_speed_kmh - b.travel_speed_kmh)
+        .slice(0, 20);
+
+      const cmsAlerts = (Array.isArray(cmsList) ? cmsList : [])
+        .flatMap((c: any) => {
+          const cmsId = String(c.CMSID || '');
+          const roadName = c.RoadName || '';
+          return (c.Messages || [])
+            .filter((m: any) => {
+              if (!m.Text) return false;
+              if (filterNorm) {
+                return norm(roadName).includes(filterNorm) || norm(m.Text).includes(filterNorm) || cmsId.toLowerCase().includes(filterNorm);
+              }
+              return m.Type === 2 || m.Type === 3 || m.Type === 4;
+            })
+            .map((m: any) => ({
+              cms_id: cmsId,
+              road_name: roadName,
+              message: m.Text,
+              message_type: m.Type ?? 0,
+            }));
+        })
+        .slice(0, 15);
+
+      out.provincial_highway = {
+        congested_sections: congested,
+        cms_alerts: cmsAlerts,
+        total_sections_checked: sections.length,
+      };
+    }
+
+    return out;
+  }
+
+  /**
+   * Query Taiwan Rail real-time status & schedules (THSR, TRA, Metro).
+   */
+  async queryRail(params: {
+    system: 'thsr' | 'tra' | 'metro';
+    station?: string;
+    origin?: string;
+    destination?: string;
+    date?: string;
+    timeAfter?: string;
+    metroSystem?: 'TRTC' | 'TYMC' | 'TMRT' | 'KRTC' | 'KLRT';
+  }): Promise<Record<string, unknown>> {
+    const token = await this.getAccessToken();
+    const normTai = (s: string) => s.replace(/台/g, '臺').trim().toLowerCase();
+    const todayTaipei = new Date(Date.now() + 8 * 3600 * 1000).toISOString().split('T')[0];
+
+    // -----------------------------------------------------------------------
+    // 1. THSR (高鐵): Schedule + Live Available Seat Status
+    // -----------------------------------------------------------------------
+    if (params.system === 'thsr') {
+      const trainDate = params.date?.trim() || todayTaipei;
+      const originKw = params.origin ? normTai(params.origin) : '';
+      const destKw = params.destination ? normTai(params.destination) : '';
+      if (!originKw || !destKw) {
+        throw new Error('THSR query requires both origin and destination station names (e.g. "台北", "左營")');
+      }
+
+      const [stations, timetables, seatStatuses] = await Promise.all([
+        withTdxCache('rail:thsr:stations', 86400, async () => {
+          const res = await fetch('https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/Station?$format=JSON', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok) return [] as any[];
+          return await res.json();
+        }).then((r) => r.data),
+        withTdxCache(`rail:thsr:timetable:${trainDate}`, 21600, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/TrainDate/${encodeURIComponent(
+              trainDate
+            )}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return [] as any[];
+          return await res.json();
+        }).then((r) => r.data),
+        withTdxCache('rail:thsr:seats', 60, async () => {
+          const res = await fetch(
+            'https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/AvailableSeatStatusList?$format=JSON',
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return [] as any[];
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.AvailableSeats || [];
+        }).then((r) => r.data),
+      ]);
+
+      const findStation = (kw: string) =>
+        (Array.isArray(stations) ? stations : []).find(
+          (s: any) =>
+            normTai(s.StationName?.Zh_tw || '').includes(kw) ||
+            (s.StationName?.En || '').toLowerCase().includes(kw)
+        );
+
+      const origSt = findStation(originKw);
+      const destSt = findStation(destKw);
+      if (!origSt || !destSt) {
+        throw new Error(`Could not match THSR station: ${!origSt ? params.origin : params.destination}`);
+      }
+
+      // Build trainNo -> seat status map for this OD pair
+      const seatMap = new Map<string, { standard: string; business: string }>();
+      for (const item of Array.isArray(seatStatuses) ? seatStatuses : []) {
+        const list = item.AvailableSeats || (item.TrainNo ? [item] : []);
+        for (const s of list) {
+          if (s.TrainNo && s.OriginStationID === origSt.StationID && s.DestinationStationID === destSt.StationID) {
+            seatMap.set(String(s.TrainNo), {
+              standard: s.StandardSeatStatus || 'Unknown',
+              business: s.BusinessSeatStatus || 'Unknown',
+            });
+          }
+        }
+      }
+
+      const timeAfter = params.timeAfter?.trim() || '';
+      const trains = (Array.isArray(timetables) ? timetables : [])
+        .map((t: any) => {
+          const stops: any[] = t.StopTimes || [];
+          const oIdx = stops.findIndex((st) => st.StationID === origSt.StationID);
+          const dIdx = stops.findIndex((st) => st.StationID === destSt.StationID);
+          if (oIdx < 0 || dIdx < 0 || oIdx >= dIdx) return null;
+          const depTime = stops[oIdx].DepartureTime || stops[oIdx].ArrivalTime || '';
+          const arrTime = stops[dIdx].ArrivalTime || stops[dIdx].DepartureTime || '';
+          if (timeAfter && depTime < timeAfter) return null;
+          const trainNo = String(t.DailyTrainInfo?.TrainNo || '');
+          const seats = seatMap.get(trainNo);
+          return {
+            train_no: trainNo,
+            departure_time: depTime,
+            arrival_time: arrTime,
+            standard_seat_status: seats?.standard,
+            business_seat_status: seats?.business,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .sort((a, b) => a.departure_time.localeCompare(b.departure_time))
+        .slice(0, 25);
+
+      return {
+        system: 'thsr',
+        train_date: trainDate,
+        origin: origSt.StationName?.Zh_tw,
+        destination: destSt.StationName?.Zh_tw,
+        total_matching: trains.length,
+        trains,
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. TRA (台鐵): v3 StationLiveBoard (live arrival/departure & delay)
+    // -----------------------------------------------------------------------
+    if (params.system === 'tra') {
+      const stationKw = params.station ? normTai(params.station) : params.origin ? normTai(params.origin) : '';
+      if (!stationKw) {
+        throw new Error('TRA query requires station name (e.g. "台北", "板橋", "新竹")');
+      }
+
+      const stations = (
+        await withTdxCache('rail:tra:stations:v3', 86400, async () => {
+          const res = await fetch('https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/Station?$format=JSON', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok) return [] as any[];
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.Stations || [];
+        })
+      ).data;
+
+      const st = (Array.isArray(stations) ? stations : []).find(
+        (s: any) => normTai(s.StationName?.Zh_tw || '') === stationKw
+      ) || (Array.isArray(stations) ? stations : []).find(
+        (s: any) => normTai(s.StationName?.Zh_tw || '').includes(stationKw)
+      );
+
+      if (!st) {
+        throw new Error(`Could not find TRA station: ${params.station || params.origin}`);
+      }
+
+      const liveBoards = (
+        await withTdxCache(`rail:tra:live:${st.StationID}`, 30, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/StationLiveBoard/Station/${st.StationID}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return [] as any[];
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.StationLiveBoards || [];
+        })
+      ).data;
+
+      const trains = (Array.isArray(liveBoards) ? liveBoards : [])
+        .map((b: any) => ({
+          train_no: b.TrainNo,
+          train_type: b.TrainTypeName?.Zh_tw || b.TrainTypeCode,
+          direction: b.Direction === 0 ? 'clockwise/southbound' : 'counter-clockwise/northbound',
+          ending_station: b.EndingStationName?.Zh_tw || '',
+          scheduled_arrival: b.ScheduleArrivalTime || undefined,
+          scheduled_departure: b.ScheduleDepartureTime || undefined,
+          delay_minutes: b.DelayTime ?? 0,
+          running_status: b.RunningStatus === 0 ? 'on_time' : b.RunningStatus === 1 ? 'delayed' : 'canceled',
+          update_time: b.UpdateTime,
+        }))
+        .slice(0, 25);
+
+      return {
+        system: 'tra',
+        station_id: st.StationID,
+        station_name: st.StationName?.Zh_tw,
+        total_found: trains.length,
+        trains,
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Metro (捷運): TRTC / TYMC / TMRT / KRTC / KLRT LiveBoard
+    // -----------------------------------------------------------------------
+    const metroSys = params.metroSystem || 'TRTC';
+    const stationKw = params.station ? normTai(params.station) : '';
+    const liveMetro = (
+      await withTdxCache(`rail:metro:live:${metroSys}`, 30, async () => {
+        const res = await fetch(
+          `https://tdx.transportdata.tw/api/basic/v2/Rail/Metro/LiveBoard/${metroSys}?$format=JSON`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) {
+          console.warn(`Metro LiveBoard/${metroSys} failed: ${res.status}`);
+          return [] as any[];
+        }
+        const json = await res.json();
+        return Array.isArray(json) ? json : [];
+      })
+    ).data;
+
+    const arrivals = (Array.isArray(liveMetro) ? liveMetro : [])
+      .filter((m: any) => {
+        if (!stationKw) return true;
+        return normTai(m.StationName?.Zh_tw || '').includes(stationKw);
+      })
+      .map((m: any) => ({
+        line_name: m.LineName?.Zh_tw || m.LineID || '',
+        station_name: m.StationName?.Zh_tw || '',
+        destination: m.DestinationStationName?.Zh_tw || m.TripHeadSign || '',
+        estimate_minutes: m.EstimateTime,
+        service_status: m.ServiceStatus,
+        update_time: m.UpdateTime || m.SrcUpdateTime,
+      }))
+      .sort((a: any, b: any) => (a.estimate_minutes ?? 999) - (b.estimate_minutes ?? 999))
+      .slice(0, 25);
+
+    return {
+      system: 'metro',
+      metro_system: metroSys,
+      station_filter: params.station || undefined,
+      total_found: arrivals.length,
+      arrivals,
+    };
+  }
 }

@@ -168,12 +168,11 @@ Deno.serve(async (req) => {
 📈 昨日 MCP 用量：
 • 總工具呼叫：${mcpTotal} 次（活躍來源：${mcpUniqueActors} 個）
 • 免費試用呼叫：${mcpTrialCalls} 次 / 個人 Token：${mcpPersonalCalls} 次
-• find_parking：${countTool('find_parking')} 次
-• check_parking_lot：${countTool('check_parking_lot')} 次
-• find_bikeshare：${countTool('find_bikeshare')} 次
-• query_traffic：${countTool('query_traffic')} 次
-• query_freeway：${countTool('query_freeway')} 次
+• query_parking：${countTool('query_parking')} 次
+• query_youbike：${countTool('query_youbike')} 次
 • query_bus：${countTool('query_bus')} 次
+• query_traffic：${countTool('query_traffic')} 次
+• query_rail：${countTool('query_rail')} 次
 
 🛡️ 配額與快取狀態：
 • 昨日匿名試用實打 TDX：${trialUpstreamHits}/80 次（${trialIpCount} 個來源 IP）

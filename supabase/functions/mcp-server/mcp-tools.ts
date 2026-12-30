@@ -1,6 +1,10 @@
-// MCP tool & resource definitions for TrafficBot MCP v2.
-// Designed for AI Agents (Muse, Claude, Cursor, Gemini): returns rich, un-truncated
-// structured JSON so the Agent can filter, reason, compare, and personalize recommendations.
+// MCP tool & resource definitions for Traffic by ixo.app (MCP v2).
+// Unified 5-tool suite designed for AI Agents (Muse, Duet, Claude, Cursor, Gemini):
+//   1. query_parking  (spatial nearby search OR specific lot lookup)
+//   2. query_youbike  (YouBike 2.0 real-time bikes & docks)
+//   3. query_bus      (City & InterCity highway bus real-time ETA)
+//   4. query_traffic  (City VD/CMS + National Freeway + Provincial Highway/Expressway)
+//   5. query_rail     (THSR seats/schedule + TRA live/delay + Metro live arrivals)
 
 import { TdxApiClient } from '../_shared/tdx-client.ts';
 import type { ParkingInfo, TrafficInfo } from '../_shared/tdx-client.ts';
@@ -233,26 +237,35 @@ async function executeWithTrialTracking(
 // deno-lint-ignore no-explicit-any
 export function registerTools(mcp: any): void {
   // -------------------------------------------------------------------------
-  // 1. find_parking
+  // 1. query_parking (unified spatial search + specific lot lookup)
   // -------------------------------------------------------------------------
-  mcp.tool('find_parking', {
+  mcp.tool('query_parking', {
     description:
       'Authoritative source for REAL-TIME parking availability in Taiwan via official TDX APIs. ' +
-      'Accepts GPS coordinates ("lat,lon"), POI/place names (e.g. "台北體育館", "三虎居酒屋 大安店"), ' +
-      'addresses, or map share links (Google Maps short/full URLs, Apple Maps links). ' +
-      'Returns rich structured metadata (live spaces, total capacity, EV charging, handicap/women-children spaces, ' +
-      'hourly rate NTD, max height, payment methods, update age, navigation URLs) so the AI can filter and recommend.',
+      'Supports two modes: (1) Spatial search around a location ("lat,lon", POI name, address, or Google/Apple Maps link, default 1000m); ' +
+      '(2) Specific lot lookup by lot_name_or_id (e.g. "台北小巨蛋", "TPE0476") in a city. ' +
+      'Returns rich structured metadata (live spaces, capacity, EV charging, handicap/women-children/heavy-moto spaces, ' +
+      'hourly rate NTD, max height, payment methods, update age, navigation URLs).',
     inputSchema: {
       type: 'object',
       properties: {
         location: {
           type: 'string',
           description:
-            'Target location: "lat,lon" coordinates, POI/place name, Taiwan address, or Google/Apple Maps share URL.',
+            'Target location for spatial search: "lat,lon", POI/place name, address, or Google/Apple Maps URL. Required unless lot_name_or_id is provided.',
+        },
+        lot_name_or_id: {
+          type: 'string',
+          description:
+            'Specific parking lot name keyword or TDX CarParkID (e.g. "台北小巨蛋", "TPE0476"). When provided without location, checks that specific lot directly.',
+        },
+        city: {
+          type: 'string',
+          description: 'TDX city code when using lot_name_or_id (e.g. "Taipei", "NewTaipei", "Taichung"). Defaults to "Taipei".',
         },
         radius: {
           type: 'number',
-          description: 'Search radius in meters (100 to 3000). Defaults to 1000 (1km).',
+          description: 'Search radius in meters (100 to 3000) for spatial search. Defaults to 1000.',
         },
         vehicle_type: {
           type: 'string',
@@ -278,13 +291,49 @@ export function registerTools(mcp: any): void {
           enum: ['distance', 'available_spaces', 'price', 'recommended'],
         },
       },
-      required: ['location'],
     },
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, 'query_traffic', async (client) => {
-        const location = String(args?.location ?? '');
+      return await executeWithTrialTracking(ctx, 'query_parking', async (client) => {
+        const lotQuery = args?.lot_name_or_id ? String(args.lot_name_or_id).trim() : '';
+        const location = args?.location ? String(args.location).trim() : '';
+        const city = String(args?.city ?? 'Taipei').trim() || 'Taipei';
+
+        if (!location && !lotQuery) {
+          return {
+            ok: false,
+            errorPayload: { error: 'Provide either location or lot_name_or_id' },
+          };
+        }
+
+        // Mode A: Specific parking lot lookup
+        if (lotQuery && !location) {
+          try {
+            const matches = await client.checkParkingLot(lotQuery, city);
+            return {
+              ok: true,
+              payload: {
+                mode: 'lot_lookup',
+                query: lotQuery,
+                city,
+                total_matching: matches.length,
+                returned_count: matches.length,
+                parking_lots: matches.map(parkingToRichJson),
+              },
+            };
+          } catch (error) {
+            return {
+              ok: false,
+              errorPayload: {
+                error: 'Parking lot lookup failed',
+                detail: error instanceof Error ? error.message : String(error),
+              },
+            };
+          }
+        }
+
+        // Mode B: Spatial nearby parking search
         const radius = normalizeRadius(args?.radius, 1000);
         const vehicleType = (args?.vehicle_type as string) || 'all';
         const category = (args?.category as string) || 'all';
@@ -314,6 +363,10 @@ export function registerTools(mcp: any): void {
           );
 
           let enriched = rawResults.map(parkingToRichJson);
+          if (lotQuery) {
+            const lq = lotQuery.toLowerCase();
+            enriched = enriched.filter((p) => p.name.toLowerCase().includes(lq) || p.id.toLowerCase() === lq);
+          }
           if (category !== 'all') {
             enriched = enriched.filter((p) => p.category === category);
           }
@@ -345,6 +398,7 @@ export function registerTools(mcp: any): void {
           return {
             ok: true,
             payload: {
+              mode: 'nearby',
               query_location: {
                 latitude: resolved.latitude,
                 longitude: resolved.longitude,
@@ -372,69 +426,12 @@ export function registerTools(mcp: any): void {
   });
 
   // -------------------------------------------------------------------------
-  // 2. check_parking_lot
+  // 2. query_youbike
   // -------------------------------------------------------------------------
-  mcp.tool('check_parking_lot', {
+  mcp.tool('query_youbike', {
     description:
-      'Look up a specific parking lot by name keyword or CarParkID in a Taiwan city (e.g. "信義威秀", "台北小巨蛋", "大安森林公園") ' +
-      'and get its real-time available spaces, rates, and update time without doing a spatial radius scan.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        lot_name_or_id: {
-          type: 'string',
-          description: 'Parking lot name keyword or TDX CarParkID.',
-        },
-        city: {
-          type: 'string',
-          description:
-            'TDX city code (e.g. "Taipei", "NewTaipei", "Taoyuan", "Taichung", "Tainan", "Kaohsiung"). Defaults to "Taipei".',
-        },
-      },
-      required: ['lot_name_or_id'],
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-    // deno-lint-ignore no-explicit-any
-    handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, 'check_parking_lot', async (client) => {
-        const lotQuery = String(args?.lot_name_or_id ?? '').trim();
-        const city = String(args?.city ?? 'Taipei').trim() || 'Taipei';
-        if (!lotQuery) {
-          return { ok: false, errorPayload: { error: 'lot_name_or_id is required' } };
-        }
-
-        try {
-          const matches = await client.checkParkingLot(lotQuery, city);
-          return {
-            ok: true,
-            payload: {
-              query: lotQuery,
-              city,
-              total_found: matches.length,
-              parking_lots: matches.map(parkingToRichJson),
-            },
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            errorPayload: {
-              error: 'check_parking_lot failed',
-              detail: error instanceof Error ? error.message : String(error),
-            },
-          };
-        }
-      });
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // 3. find_bikeshare
-  // -------------------------------------------------------------------------
-  mcp.tool('find_bikeshare', {
-    description:
-      'Find nearby YouBike 2.0 / public bikeshare stations in Taiwan with REAL-TIME available bikes ' +
-      '(including e-bikes if available) and empty return docks. Ideal for Park-and-Ride recommendations ' +
-      'when parking near the destination is full or expensive.',
+      'Query nearby YouBike 2.0 / public bikeshare stations in Taiwan with REAL-TIME available bikes ' +
+      '(including general bikes and YouBike 2.0E e-bikes) and empty return docks.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -452,7 +449,7 @@ export function registerTools(mcp: any): void {
     annotations: { readOnlyHint: true, destructiveHint: false },
     // deno-lint-ignore no-explicit-any
     handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, 'find_bikeshare', async (client) => {
+      return await executeWithTrialTracking(ctx, 'query_youbike', async (client) => {
         const location = String(args?.location ?? '');
         const radius = Math.min(2000, normalizeRadius(args?.radius, 800));
 
@@ -482,7 +479,7 @@ export function registerTools(mcp: any): void {
           return {
             ok: false,
             errorPayload: {
-              error: 'Bikeshare query failed',
+              error: 'YouBike query failed',
               detail: error instanceof Error ? error.message : String(error),
             },
           };
@@ -492,118 +489,7 @@ export function registerTools(mcp: any): void {
   });
 
   // -------------------------------------------------------------------------
-  // 4. query_traffic
-  // -------------------------------------------------------------------------
-  mcp.tool('query_traffic', {
-    description:
-      'Authoritative source for REAL-TIME city road traffic conditions in Taiwan via official TDX APIs. ' +
-      'Accepts "lat,lon", POI names, addresses, or Google/Apple Maps links. Returns nearby road speed, ' +
-      'congestion status (smooth/slow/congested), and CMS sign messages.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        location: {
-          type: 'string',
-          description: 'Location: "lat,lon", POI/place name, address, or Google/Apple Maps link.',
-        },
-        radius: {
-          type: 'number',
-          description: 'Search radius in meters (100 to 3000). Defaults to 1000.',
-        },
-      },
-      required: ['location'],
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-    // deno-lint-ignore no-explicit-any
-    handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, 'query_traffic', async (client) => {
-        const location = String(args?.location ?? '');
-        const radius = normalizeRadius(args?.radius, 1000);
-
-        const resolved = await resolveLocation(location);
-        if (!resolved) {
-          return { ok: false, errorPayload: { error: 'Could not resolve location', location } };
-        }
-
-        try {
-          const results = await client.queryNearbyTraffic(resolved.latitude, resolved.longitude, radius);
-          const sliced = results.slice(0, 20).map(trafficToJson);
-          return {
-            ok: true,
-            payload: {
-              query_location: {
-                latitude: resolved.latitude,
-                longitude: resolved.longitude,
-                resolved_name: resolved.resolvedName,
-              },
-              radius_m: radius,
-              total_matching: results.length,
-              returned_count: sliced.length,
-              traffic: sliced,
-              coverage_note:
-                results.length === 0
-                  ? `No active VD or CMS sensors reported live data within ${radius}m. Do not assume traffic is smooth solely from empty sensor results.`
-                  : undefined,
-            },
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            errorPayload: {
-              error: 'Traffic query failed',
-              detail: error instanceof Error ? error.message : String(error),
-            },
-          };
-        }
-      });
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // 5. query_freeway
-  // -------------------------------------------------------------------------
-  mcp.tool('query_freeway', {
-    description:
-      'Query REAL-TIME Taiwan National Freeway (國道1號/3號/5號 etc.) traffic speeds, congested sections, ' +
-      'and highway CMS incident/construction alerts via TDX.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        freeway_name: {
-          type: 'string',
-          description: 'Optional freeway or section filter (e.g. "國道1號", "國道5號", "五股", "圓山"). Omit for nationwide congested sections.',
-        },
-      },
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-    // deno-lint-ignore no-explicit-any
-    handler: async (args: any, ctx?: any) => {
-      return await executeWithTrialTracking(ctx, 'query_freeway', async (client) => {
-        const filter = args?.freeway_name ? String(args.freeway_name) : undefined;
-        try {
-          const freewayData = await client.queryFreewayTraffic(filter);
-          return {
-            ok: true,
-            payload: {
-              filter: filter || 'all_congested',
-              ...freewayData,
-            },
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            errorPayload: {
-              error: 'Freeway query failed',
-              detail: error instanceof Error ? error.message : String(error),
-            },
-          };
-        }
-      });
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // 6. query_bus
+  // 3. query_bus
   // -------------------------------------------------------------------------
   mcp.tool('query_bus', {
     description:
@@ -615,7 +501,7 @@ export function registerTools(mcp: any): void {
       properties: {
         route_name: {
           type: 'string',
-          description: 'Bus route name (e.g. "299", "307", "紅30", "藍1"). Optional if location or stop_name is given.',
+          description: 'Bus route name (e.g. "299", "9026", "紅30"). Optional if location or stop_name is given.',
         },
         stop_name: {
           type: 'string',
@@ -627,7 +513,7 @@ export function registerTools(mcp: any): void {
         },
         city: {
           type: 'string',
-          description: 'TDX city code (e.g. "Taipei", "NewTaipei", "Taichung", "Kaohsiung"). Defaults to "Taipei" (or inferred from location).',
+          description: 'TDX city code (e.g. "Taipei", "NewTaipei", "Taichung"). Defaults to "Taipei" (or inferred from location).',
         },
         radius: {
           type: 'number',
@@ -648,9 +534,7 @@ export function registerTools(mcp: any): void {
         if (!routeName && !stopName && !location) {
           return {
             ok: false,
-            errorPayload: {
-              error: 'At least one of route_name, stop_name, or location is required',
-            },
+            errorPayload: { error: 'At least one of route_name, stop_name, or location is required' },
           };
         }
 
@@ -681,9 +565,7 @@ export function registerTools(mcp: any): void {
             ok: true,
             payload: {
               query_location:
-                latitude !== undefined
-                  ? { latitude, longitude, resolved_name: resolvedName }
-                  : undefined,
+                latitude !== undefined ? { latitude, longitude, resolved_name: resolvedName } : undefined,
               ...busData,
             },
           };
@@ -701,6 +583,174 @@ export function registerTools(mcp: any): void {
   });
 
   // -------------------------------------------------------------------------
+  // 4. query_traffic (unified city VD/CMS + Freeway + Provincial Highway)
+  // -------------------------------------------------------------------------
+  mcp.tool('query_traffic', {
+    description:
+      'Query REAL-TIME Taiwan road traffic conditions via official TDX APIs. ' +
+      'Supports: (1) City road traffic around a location (VD speeds + CMS signs); ' +
+      '(2) National Freeways (國道1/3/5號) & Provincial Highways/Expressways (省道/快速道路如台61/台64/蘇花改) ' +
+      'live speeds, congested sections, and CMS construction/incident alerts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        location: {
+          type: 'string',
+          description: 'Optional city location ("lat,lon", POI, address, or Maps link) for local VD/CMS road conditions.',
+        },
+        highway_name: {
+          type: 'string',
+          description: 'Optional freeway, provincial highway, or section filter (e.g. "國道1號", "國道3號", "汐止", "台64").',
+        },
+        scope: {
+          type: 'string',
+          description: 'Traffic scope when querying highways without location: "all" (default), "freeway", or "provincial".',
+          enum: ['all', 'freeway', 'provincial'],
+        },
+        radius: {
+          type: 'number',
+          description: 'Search radius in meters when location is given (100 to 3000). Defaults to 1000.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    // deno-lint-ignore no-explicit-any
+    handler: async (args: any, ctx?: any) => {
+      return await executeWithTrialTracking(ctx, 'query_traffic', async (client) => {
+        const location = args?.location ? String(args.location).trim() : '';
+        const highwayName = args?.highway_name ? String(args.highway_name).trim() : undefined;
+        const scope = (args?.scope as 'freeway' | 'provincial' | 'all') || 'all';
+        const radius = normalizeRadius(args?.radius, 1000);
+
+        const payload: Record<string, unknown> = {};
+
+        try {
+          // 1. City traffic if location provided
+          if (location) {
+            const resolved = await resolveLocation(location);
+            if (!resolved) {
+              return { ok: false, errorPayload: { error: 'Could not resolve location', location } };
+            }
+            const results = await client.queryNearbyTraffic(resolved.latitude, resolved.longitude, radius);
+            const sliced = results.slice(0, 20).map(trafficToJson);
+            payload.city_traffic = {
+              query_location: {
+                latitude: resolved.latitude,
+                longitude: resolved.longitude,
+                resolved_name: resolved.resolvedName,
+              },
+              radius_m: radius,
+              total_matching: results.length,
+              returned_count: sliced.length,
+              traffic: sliced,
+              coverage_note:
+                results.length === 0
+                  ? `No active VD or CMS sensors reported live data within ${radius}m. Do not assume traffic is smooth solely from empty sensor results.`
+                  : undefined,
+            };
+          }
+
+          // 2. Highway / Freeway traffic if highway_name provided OR no location given
+          if (highwayName || !location) {
+            payload.highway_traffic = await client.queryHighwayTraffic({
+              highwayName,
+              scope,
+            });
+          }
+
+          return { ok: true, payload };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Traffic query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
+    },
+  });
+
+  // -------------------------------------------------------------------------
+  // 5. query_rail (THSR + TRA + Metro)
+  // -------------------------------------------------------------------------
+  mcp.tool('query_rail', {
+    description:
+      'Query REAL-TIME Taiwan rail transit via official TDX APIs: ' +
+      '(1) "thsr" (高鐵): daily timetable + live standard/business seat availability between origin & destination; ' +
+      '(2) "tra" (台鐵): live station arrival/departure board with real-time delay_minutes; ' +
+      '(3) "metro" (捷運): live train arrival countdown for TRTC (台北捷運), TYMC (桃捷), TMRT (中捷), KRTC/KLRT (高雄捷運/輕軌).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        system: {
+          type: 'string',
+          description: 'Rail system: "thsr" (高鐵), "tra" (台鐵), or "metro" (捷運).',
+          enum: ['thsr', 'tra', 'metro'],
+        },
+        station: {
+          type: 'string',
+          description: 'Station name for TRA or Metro (e.g. "台北", "板橋", "台北小巨蛋").',
+        },
+        origin: {
+          type: 'string',
+          description: 'Origin station name for THSR (e.g. "台北", "板橋", "台中").',
+        },
+        destination: {
+          type: 'string',
+          description: 'Destination station name for THSR (e.g. "左營", "台南", "台北").',
+        },
+        date: {
+          type: 'string',
+          description: 'Travel date for THSR in YYYY-MM-DD (defaults to today in Asia/Taipei).',
+        },
+        time_after: {
+          type: 'string',
+          description: 'Optional earliest departure time for THSR in HH:MM (e.g. "18:00").',
+        },
+        metro_system: {
+          type: 'string',
+          description: 'Metro operator code when system="metro": TRTC (default), TYMC, TMRT, KRTC, KLRT.',
+          enum: ['TRTC', 'TYMC', 'TMRT', 'KRTC', 'KLRT'],
+        },
+      },
+      required: ['system'],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    // deno-lint-ignore no-explicit-any
+    handler: async (args: any, ctx?: any) => {
+      return await executeWithTrialTracking(ctx, 'query_rail', async (client) => {
+        const system = String(args?.system ?? '') as 'thsr' | 'tra' | 'metro';
+        if (!['thsr', 'tra', 'metro'].includes(system)) {
+          return { ok: false, errorPayload: { error: 'system must be one of: thsr, tra, metro' } };
+        }
+
+        try {
+          const railData = await client.queryRail({
+            system,
+            station: args?.station ? String(args.station) : undefined,
+            origin: args?.origin ? String(args.origin) : undefined,
+            destination: args?.destination ? String(args.destination) : undefined,
+            date: args?.date ? String(args.date) : undefined,
+            timeAfter: args?.time_after ? String(args.time_after) : undefined,
+            metroSystem: args?.metro_system as any,
+          });
+          return { ok: true, payload: railData };
+        } catch (error) {
+          return {
+            ok: false,
+            errorPayload: {
+              error: 'Rail query failed',
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      });
+    },
+  });
+
+  // -------------------------------------------------------------------------
   // Resource: coverage guide
   // -------------------------------------------------------------------------
   if (typeof mcp.resource === 'function') {
@@ -708,7 +758,7 @@ export function registerTools(mcp: any): void {
       'trafficbot://coverage',
       {
         name: 'Taiwan TDX Coverage Guide',
-        description: 'Coverage notes for Taiwan 22 cities/counties (live parking, on-street, YouBike, freeway).',
+        description: 'Coverage notes for Taiwan 22 cities/counties (parking, YouBike, bus, road traffic, rail).',
         mimeType: 'application/json',
       },
       () => ({
@@ -717,23 +767,15 @@ export function registerTools(mcp: any): void {
             uri: 'trafficbot://coverage',
             mimeType: 'application/json',
             text: JSON.stringify({
+              tools: ['query_parking', 'query_youbike', 'query_bus', 'query_traffic', 'query_rail'],
               live_offstreet_parking: [
-                'Taipei (via TCMSV + TDX)',
-                'NewTaipei',
-                'Taoyuan',
-                'Taichung',
-                'Tainan',
-                'Kaohsiung',
-                'Keelung (partial)',
-                'Hsinchu',
-                'ChanghuaCounty',
-                'PingtungCounty',
-                'YilanCounty',
-                'HualienCounty',
-                'TaitungCounty',
+                'Taipei (TCMSV + TDX)', 'NewTaipei', 'Taoyuan', 'Taichung', 'Tainan', 'Kaohsiung',
+                'Keelung (partial)', 'Hsinchu', 'ChanghuaCounty', 'PingtungCounty', 'YilanCounty', 'HualienCounty', 'TaitungCounty',
               ],
-              bikeshare: 'Nationwide YouBike 2.0 / TDX Bike NearBy API',
-              freeway: 'Nationwide Freeway 1, 3, 5, etc. live sections & CMS',
+              youbike: 'Nationwide YouBike 2.0 / TDX Bike Basic City API',
+              bus: 'Nationwide City Bus + InterCity/Highway Bus (e.g. 9026)',
+              traffic: 'City VD/CMS + National Freeways + Provincial Highways',
+              rail: 'THSR (schedule + live seats), TRA (v3 LiveBoard + delay), Metro (TRTC/TYMC/TMRT/KRTC/KLRT)',
               portal_url: TRAFFIC_PORTAL_URL,
             }),
           },
