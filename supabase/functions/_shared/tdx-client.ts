@@ -2519,9 +2519,11 @@ export class TdxApiClient {
       ).data;
 
       const seatStatuses = (
-        await withTdxCache('rail:thsr:seats:v2', 60, async () => {
+        await withTdxCache(`rail:thsr:seats:v3:${origSt.StationID}`, 60, async () => {
           const res = await fetch(
-            'https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/AvailableSeatStatusList?$format=JSON',
+            `https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/AvailableSeatStatusList/${encodeURIComponent(
+              origSt.StationID
+            )}?$format=JSON`,
             { headers: { Authorization: `Bearer ${token}` } }
           );
           if (!res.ok) return [] as any[];
@@ -2531,6 +2533,7 @@ export class TdxApiClient {
       ).data;
 
       // Build trainNo -> seat status map (only valid for today's live trains)
+      const normTrainNo = (n: unknown) => String(n ?? '').trim().padStart(4, '0');
       const mapSeatCode = (code?: string) => {
         if (!code) return undefined;
         if (code === 'O') return 'available (O)';
@@ -2543,17 +2546,17 @@ export class TdxApiClient {
         for (const item of Array.isArray(seatStatuses) ? seatStatuses : []) {
           const list = item.AvailableSeats || (item.TrainNo ? [item] : []);
           for (const s of list) {
-            const trainNo = String(s.TrainNo || '');
-            if (!trainNo) continue;
+            const trainNo = normTrainNo(s.TrainNo);
+            if (!trainNo || trainNo === '0000') continue;
             if (Array.isArray(s.StopStations)) {
-              const origStop = s.StopStations.find((st: any) => st.StationID === origSt.StationID);
+              const origStop = s.StopStations.find((st: any) => st.StationID === origSt.StationID) || s.StopStations[0];
               if (origStop) {
                 seatMap.set(trainNo, {
                   standard: mapSeatCode(origStop.StandardSeatStatus),
                   business: mapSeatCode(origStop.BusinessSeatStatus),
                 });
               }
-            } else if (s.OriginStationID === origSt.StationID && s.DestinationStationID === destSt.StationID) {
+            } else if (s.StandardSeatStatus || s.BusinessSeatStatus) {
               seatMap.set(trainNo, {
                 standard: mapSeatCode(s.StandardSeatStatus),
                 business: mapSeatCode(s.BusinessSeatStatus),
@@ -2574,7 +2577,7 @@ export class TdxApiClient {
           const arrTime = stops[dIdx].ArrivalTime || stops[dIdx].DepartureTime || '';
           if (timeAfter && depTime < timeAfter) return null;
           const trainNo = String(t.DailyTrainInfo?.TrainNo || '');
-          const seats = seatMap.get(trainNo);
+          const seats = seatMap.get(normTrainNo(trainNo));
           return {
             train_no: trainNo,
             departure_time: depTime,
