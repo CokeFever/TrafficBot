@@ -156,12 +156,54 @@ mcpApp.all('/mcp', async (c) => {
 
   const clientAccept = c.req.header('Accept') || '';
   let rpcMethod = '';
+  let peekBody: any = null;
   if (c.req.method === 'POST') {
     try {
-      const peek = await c.req.raw.clone().json();
-      rpcMethod = peek?.method || '';
+      peekBody = await c.req.raw.clone().json();
+      rpcMethod = peekBody?.method || '';
     } catch {
       // ignore
+    }
+  }
+
+  // Upgrade guidance for legacy v1 tool names cached in AI Agent skills/memories
+  if (rpcMethod === 'tools/call') {
+    const legacyUpgrades: Record<string, string> = {
+      find_parking: 'query_parking',
+      check_parking_lot: 'query_parking',
+      find_bikeshare: 'query_youbike',
+      query_freeway: 'query_traffic',
+    };
+    const requestedTool = peekBody?.params?.name;
+    const targetTool = requestedTool ? legacyUpgrades[requestedTool] : undefined;
+    if (targetTool) {
+      const msg =
+        `Tool "${requestedTool}" has been upgraded and consolidated into "${targetTool}". ` +
+        `Please refresh your MCP tool list (tools/list) and update your saved skill/instructions to use the 5 unified tools: ` +
+        `query_parking, query_youbike, query_bus, query_traffic, and query_rail.\n\n` +
+        `（工具「${requestedTool}」已整合升級為「${targetTool}」，請重新讀取 tools/list 並更新您的技能記錄：停車請改用 query_parking、YouBike 請改用 query_youbike、公車客運請用 query_bus、市區與國道／省道路況請改用 query_traffic，另新增雙鐵捷運 query_rail。）`;
+      const payload = JSON.stringify({
+        jsonrpc: '2.0',
+        id: peekBody?.id ?? null,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: msg }],
+        },
+      });
+      if (clientAccept.includes('text/event-stream')) {
+        return new Response(`data: ${payload}\n\n`, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          },
+        });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
   }
 

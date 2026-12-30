@@ -2478,34 +2478,17 @@ export class TdxApiClient {
         throw new Error('THSR query requires both origin and destination station names (e.g. "台北", "左營")');
       }
 
-      const [stations, timetables, seatStatuses] = await Promise.all([
-        withTdxCache('rail:thsr:stations', 86400, async () => {
+      const stations = (
+        await withTdxCache('rail:thsr:stations:v2', 86400, async () => {
           const res = await fetch('https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/Station?$format=JSON', {
             headers: { Authorization: `Bearer ${token}` },
           });
-          if (!res.ok) return [] as any[];
-          return await res.json();
-        }).then((r) => r.data),
-        withTdxCache(`rail:thsr:timetable:${trainDate}`, 21600, async () => {
-          const res = await fetch(
-            `https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/TrainDate/${encodeURIComponent(
-              trainDate
-            )}?$format=JSON`,
-            { headers: { Authorization: `Bearer ${token}` } }
-          );
-          if (!res.ok) return [] as any[];
-          return await res.json();
-        }).then((r) => r.data),
-        withTdxCache('rail:thsr:seats', 60, async () => {
-          const res = await fetch(
-            'https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/AvailableSeatStatusList?$format=JSON',
-            { headers: { Authorization: `Bearer ${token}` } }
-          );
-          if (!res.ok) return [] as any[];
+          if (!res.ok) throw new Error(`THSR Station API failed: ${res.status}`);
           const json = await res.json();
-          return Array.isArray(json) ? json : json.AvailableSeats || [];
-        }).then((r) => r.data),
-      ]);
+          if (!Array.isArray(json) || json.length === 0) throw new Error('THSR Station API returned empty');
+          return json;
+        })
+      ).data;
 
       const findStation = (kw: string) =>
         (Array.isArray(stations) ? stations : []).find(
@@ -2519,6 +2502,33 @@ export class TdxApiClient {
       if (!origSt || !destSt) {
         throw new Error(`Could not match THSR station: ${!origSt ? params.origin : params.destination}`);
       }
+
+      const timetables = (
+        await withTdxCache(`rail:thsr:timetable:v2:${trainDate}`, 21600, async () => {
+          const res = await fetch(
+            `https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/DailyTimetable/TrainDate/${encodeURIComponent(
+              trainDate
+            )}?$format=JSON`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) throw new Error(`THSR Timetable API failed: ${res.status}`);
+          const json = await res.json();
+          if (!Array.isArray(json) || json.length === 0) throw new Error('THSR Timetable API returned empty');
+          return json;
+        })
+      ).data;
+
+      const seatStatuses = (
+        await withTdxCache('rail:thsr:seats:v2', 60, async () => {
+          const res = await fetch(
+            'https://tdx.transportdata.tw/api/basic/v2/Rail/THSR/AvailableSeatStatusList?$format=JSON',
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!res.ok) return [] as any[];
+          const json = await res.json();
+          return Array.isArray(json) ? json : json.AvailableSeats || [];
+        })
+      ).data;
 
       // Build trainNo -> seat status map for this OD pair
       const seatMap = new Map<string, { standard: string; business: string }>();
@@ -2578,13 +2588,15 @@ export class TdxApiClient {
       }
 
       const stations = (
-        await withTdxCache('rail:tra:stations:v3', 86400, async () => {
+        await withTdxCache('rail:tra:stations:v3_1', 86400, async () => {
           const res = await fetch('https://tdx.transportdata.tw/api/basic/v3/Rail/TRA/Station?$format=JSON', {
             headers: { Authorization: `Bearer ${token}` },
           });
-          if (!res.ok) return [] as any[];
+          if (!res.ok) throw new Error(`TRA Station API failed: ${res.status}`);
           const json = await res.json();
-          return Array.isArray(json) ? json : json.Stations || [];
+          const arr = Array.isArray(json) ? json : json.Stations || [];
+          if (arr.length === 0) throw new Error('TRA Station API returned empty');
+          return arr;
         })
       ).data;
 
