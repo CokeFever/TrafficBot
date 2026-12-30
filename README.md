@@ -1,4 +1,4 @@
-# 🚗 ixo.app Traffic (TrafficBot) — 台灣即時停車與交通 MCP 服務
+# 🚗 TW Traffic MCP (TrafficBot) — 台灣即時停車與交通 MCP 服務
 
 專為 **AI Agent**（Muse、Duet、Claude、Cursor、Gemini 等）打造的台灣即時停車與交通情報 **Model Context Protocol (MCP)** 服務。整合交通部 **TDX 運輸資料流通服務** 與台北市開放資料，透過 **Cloudflare Workers + Supabase Edge Functions** 提供低延遲、免登入即可試用的 Streamable HTTP MCP 端點。
 

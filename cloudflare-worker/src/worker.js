@@ -130,8 +130,8 @@ function renderHubHtml() {
   <div class="grid">
     <a class="card" href="/traffic">
       <span class="badge">LIVE · MCP v2</span>
-      <h2>🚗 ixo.app 停車場與交通查詢服務</h2>
-      <p>ixo.app Traffic Connector：即時路外/路邊車位、充電樁、限高費率、YouBike 2.0、市區與國道即時路況。支援免註冊試用與 TDX 金鑰綁定。</p>
+      <h2>🚗 TW Traffic MCP</h2>
+      <p>ixo.app 台灣即時交通 MCP：路外/路邊車位、充電樁、YouBike 2.0、公車客運、市區／國道／省道路況與高鐵台鐵捷運查詢。支援免註冊試用與 TDX 金鑰綁定。</p>
     </a>
   </div>
   <footer>Powered by <a href="https://ixo.app">ixo.app</a> · Cloudflare Workers + Supabase Edge</footer>
@@ -190,8 +190,8 @@ function renderTrafficPortalHtml() {
 <body>
 <div class="wrap">
   <div class="nav"><a href="/">← ixo.app MCP Hub</a></div>
-  <h1>🚗 ixo.app 停車場與交通查詢服務</h1>
-  <p class="lead">ixo.app Traffic Connector：專為 AI Agent（Muse、Duet、Claude、Cursor、Gemini）設計的台灣即時停車與交通情報服務。資料來源為交通部 TDX 官方平台，支援 Google / Apple Maps 分享短網址與地標解析。</p>
+  <h1>🚗 TW Traffic MCP</h1>
+  <p class="lead">ixo.app 台灣即時停車與交通情報 MCP 服務，專為 AI Agent（Muse、Duet、Claude、Cursor、Gemini）設計。資料來源為交通部 TDX 官方平台，支援 Google / Apple Maps 分享短網址與地標解析。</p>
 
   <div class="card">
     <h2>1. 免註冊直接試用（Zero-Auth Trial）</h2>
@@ -205,7 +205,7 @@ function renderTrafficPortalHtml() {
       <p style="margin:0 0 8px; font-size:13.5px; color:var(--text);"><strong>一鍵複製給 AI Agent（如 Muse / Duet）的連線指令：</strong></p>
       <pre id="trialPrompt">請幫我連接公開的 Streamable HTTP MCP Server：https://mcp.ixo.app/traffic/mcp
 先做連線測試並列出所有可用工具，確認可用後存成可重複使用的技能：
-- Connector 名稱：Traffic by ixo.app
+- Connector 名稱：TW Traffic MCP
 - 技能/服務名稱：ixo.app 停車場與交通查詢服務</pre>
       <button class="btn" onclick="copyText(document.getElementById('trialPrompt').textContent, this)">複製連線 Prompt</button>
     </div>
@@ -301,7 +301,7 @@ document.getElementById('bindForm').addEventListener('submit', async (e) => {
       };
       const promptText =
         '請幫我連接外部的 Streamable HTTP MCP Server，先做連線測試並列出所有可用工具後存成可重複使用的技能：\\n' +
-        '- Connector 名稱：Traffic by ixo.app\\n' +
+        '- Connector 名稱：TW Traffic MCP\\n' +
         '- 技能/服務名稱：ixo.app 停車場與交通查詢服務\\n' +
         '- MCP URL: ' + data.mcp_url + '\\n' +
         '- Bearer Token (若系統會自動加 Bearer 前綴，請僅填 Token 本身): ' + data.token;
