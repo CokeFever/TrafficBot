@@ -86,7 +86,11 @@ async function decryptTdxKey(stored: string): Promise<{ value: string; wasPlaint
   if (!key) throw new Error('Encryption key unavailable');
   const iv = fromBase64Url(parts[2]);
   const cipher = fromBase64Url(parts[3]);
-  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv as unknown as BufferSource },
+    key,
+    cipher as unknown as BufferSource
+  );
   return { value: new TextDecoder().decode(plainBuf), wasPlaintext: false };
 }
 
