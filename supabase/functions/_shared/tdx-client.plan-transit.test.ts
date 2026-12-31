@@ -191,6 +191,8 @@ interface World {
   metroStationOfLine: unknown[];
   traTrains: unknown;
   busRoutes: Record<string, unknown[]>;
+  /** THSR timetable. The default is THSR_TRAINS. */
+  thsrTrains?: unknown[];
   requested: string[];
 }
 
@@ -202,7 +204,7 @@ function respond(world: World, url: string): unknown | undefined {
   };
   if (url.includes('/protocol/openid-connect/token')) return { access_token: 'test', expires_in: 3600 };
   if (url.includes('Rail/THSR/Station')) return THSR_STATIONS;
-  if (url.includes('Rail/THSR/DailyTimetable')) return THSR_TRAINS;
+  if (url.includes('Rail/THSR/DailyTimetable')) return world.thsrTrains ?? THSR_TRAINS;
   if (url.includes('Rail/THSR/AvailableSeatStatus')) return [];
   if (url.includes('Bus/StopOfRoute')) return world.busRoutes[scopeOf('Bus/StopOfRoute')!];
   if (url.includes('Bus/Stop/')) return BUS_STOPS[scopeOf('Bus/Stop')!];
@@ -722,8 +724,186 @@ clientTest('planTransit: a feeder with a long estimated headway lowers the booke
   eq(feeder.estimated_headway_min, 30, 'with a 30-minute estimated headway');
   const check = payload.booked_thsr_check;
   assert(check.buffer_min >= 20, `the buffer of ${check.buffer_min} minutes is "ok" by itself`);
-  eq(check.risk_level, 'tight', 'the rating is lowered because the wait is an estimate');
+  // The conservative end has the full 30-minute wait, not the 15 minutes of the point estimate.
+  const [conservativeBuffer, optimisticBuffer] = check.buffer_min_range;
+  assert(
+    conservativeBuffer >= 10 && conservativeBuffer < 20,
+    `the conservative buffer of ${conservativeBuffer} minutes is "tight"`
+  );
+  assert(check.buffer_min - conservativeBuffer >= 10, 'the conservative end has a longer wait than the point estimate');
+  assert(optimisticBuffer - check.buffer_min >= 10, 'the optimistic end has a shorter wait than the point estimate');
+  eq(check.risk_level, 'tight', 'the rating comes from the conservative end, with one downgrade only');
+  assert(check.suggested_action.includes('不確定'), 'the action says that the arrival is not certain');
+  eq(check.feeder_arrival_time_range.length, 2, 'the check has the feeder arrival range');
   assert(payload.warnings.some((w: string) => w.includes('班距估算')), 'the warning says why');
+  // The conservative feeder arrival still keeps the 10-minute minimum of the train.
+  const combined = payload.itineraries[0];
+  eq(combined.total_min_range[1], combined.total_min, 'the THSR arrival is the conservative end');
+  assert(combined.uncertainty_basis.includes('高鐵'), 'the basis names the THSR rule');
+});
+
+clientTest('planTransit: the booked-train check uses the feeder with the largest conservative buffer', async () => {
+  // The metro feeder is the fastest: it arrives at 08:19. It has two estimated
+  // waits, so its conservative arrival is 08:24.
+  // Bus 236 has a realtime ETA of 3 min 50 s at 公館. Its point arrival is
+  // 08:20, and its conservative arrival is 08:21.
+  // The booked train leaves at 08:31.
+  const payload = await withWorld(
+    '2026-03-10T08:00',
+    {
+      busEta: {
+        Taipei: [{
+          RouteName: zh('236'),
+          Direction: 0,
+          StopUID: 'TPE-A',
+          StopID: 'TPE-A',
+          StopName: zh('公館'),
+          EstimateTime: 230,
+          StopStatus: 0,
+          UpdateTime: '2026-03-10T08:00:00+08:00',
+        }],
+      },
+    },
+    () =>
+      plan({
+        origin: GONGGUAN,
+        destination: { text: '高鐵台中站' },
+        departAt: '2026-03-10T08:00',
+        bookedThsr: { train_no: '0609', date: '2026-03-10', from_station: '台北', to_station: '台中' },
+      })
+  );
+  eq(rides(payload.itineraries[0])[0].mode, 'metro', 'the itineraries keep the point order: the metro is first');
+  const busFeeder = payload.itineraries.find((itinerary: Payload) => rides(itinerary)[0].routeName === '236');
+  assert(busFeeder, 'the 236 feeder is an alternative');
+  eq(rides(busFeeder)[0].time_source, 'realtime', 'with its realtime ETA');
+
+  const check = payload.booked_thsr_check;
+  eq(check.feeder_arrival_time, '08:20', 'the check uses the 236 feeder, not the 08:19 metro feeder');
+  const [conservativeBuffer] = check.buffer_min_range;
+  assert(conservativeBuffer >= 10, `the conservative buffer is ${conservativeBuffer} minutes`);
+  // The metro feeder has a conservative buffer of 7 minutes, which is at_risk.
+  eq(check.risk_level, 'tight', 'the rating is the rating of the 236 feeder');
+  assert(
+    payload.warnings.some((w: string) => w.includes('保守抵達最早') && w.includes('236')),
+    'a warning names the feeder of the check'
+  );
+});
+
+clientTest('planTransit: the booked-train check uses a feeder that is in the THSR itineraries', async () => {
+  // Bus 236 is at 公館 now. The planner boards it inside the 1-minute grace,
+  // and its point arrival at the THSR station is about 08:16. The conservative
+  // end of a grace leg is null.
+  // The metro feeder arrives at 08:19, and its conservative arrival has a bound.
+  // The booked train leaves at 08:27. The 236 feeder keeps the 10-minute
+  // minimum and the metro feeder does not, so only 236 + THSR is an itinerary.
+  // A check that prefers a feeder with a bound uses the metro feeder: it then
+  // describes a feeder that is not in the itineraries.
+  const payload = await withWorld(
+    '2026-03-10T08:00',
+    {
+      thsrTrains: [...THSR_TRAINS, thsrTrain('0607', 507)],
+      busEta: {
+        Taipei: [{
+          RouteName: zh('236'),
+          Direction: 0,
+          StopUID: 'TPE-A',
+          StopID: 'TPE-A',
+          StopName: zh('公館'),
+          EstimateTime: 0,
+          StopStatus: 0,
+          UpdateTime: '2026-03-10T08:00:00+08:00',
+        }],
+      },
+    },
+    () =>
+      plan({
+        origin: GONGGUAN,
+        destination: { text: '高鐵台中站' },
+        departAt: '2026-03-10T08:00',
+        bookedThsr: { train_no: '0607', date: '2026-03-10', from_station: '台北', to_station: '台中' },
+      })
+  );
+  assert(payload.itineraries.length >= 1, 'a feeder + booked train exists');
+  for (const itinerary of payload.itineraries) {
+    const last = itinerary.legs[itinerary.legs.length - 1];
+    eq(last.train_no, '0607', 'each itinerary ends with the booked train');
+    assert(rides(itinerary)[0].mode !== 'metro', 'the 08:19 metro feeder is too late for the 08:27 train');
+  }
+  const busItinerary = payload.itineraries.find((itinerary: Payload) => rides(itinerary)[0].routeName === '236');
+  assert(busItinerary, 'the 236 feeder connects to the booked train');
+  eq(rides(busItinerary)[0].grace, true, 'the 236 leg used the grace');
+  const thsrLeg = busItinerary.legs[busItinerary.legs.length - 1];
+  const feederEnd = busItinerary.legs[busItinerary.legs.length - 2];
+
+  const check = payload.booked_thsr_check;
+  eq(check.feeder_arrival_time, feederEnd.arrive, 'the check uses the 236 feeder, which is in the itineraries');
+  assert(check.feeder_arrival_time !== '08:19', 'the check does not use the metro feeder');
+  eq(check.buffer_min, thsrLeg.wait_min, 'the buffer of the check is the THSR wait of that itinerary');
+  assert(check.buffer_min >= THSR_MIN_TRANSFER_MIN, `the buffer of ${check.buffer_min} minutes connects`);
+  eq(check.buffer_min_range[0], null, 'a grace leg has no conservative bound: null is at index 0');
+  eq(check.buffer_min_range[1] >= check.buffer_min, true, 'the optimistic buffer is at index 1');
+  eq(check.risk_level, 'at_risk', 'no conservative bound is at_risk');
+  assert(!check.suggested_action.includes('已錯過'), 'the check does not say that the train is missed');
+  eq(check.alternative_trains, undefined, 'no other train is suggested when an itinerary connects');
+});
+
+clientTest('planTransit: the other trains start from the earliest point arrival of the feeders', async () => {
+  // The booked train leaves at 08:24. Bus 236 (grace, point arrival about
+  // 08:16) and the metro (08:19) are less than 10 minutes before it, so no
+  // feeder connects. The check can use the metro feeder, which has a
+  // conservative bound. The 08:27 train is 10 minutes or more after the 236
+  // arrival and less than 10 minutes after the metro arrival: it is in the
+  // list only when the list starts from the fastest feeder.
+  const payload = await withWorld(
+    '2026-03-10T08:00',
+    {
+      thsrTrains: [...THSR_TRAINS, thsrTrain('0607', 507)],
+      busEta: {
+        Taipei: [{
+          RouteName: zh('236'),
+          Direction: 0,
+          StopUID: 'TPE-A',
+          StopID: 'TPE-A',
+          StopName: zh('公館'),
+          EstimateTime: 0,
+          StopStatus: 0,
+          UpdateTime: '2026-03-10T08:00:00+08:00',
+        }],
+      },
+    },
+    () =>
+      plan({
+        origin: GONGGUAN,
+        destination: { text: '高鐵台中站' },
+        departAt: '2026-03-10T08:00',
+        bookedThsr: { train_no: '0605', date: '2026-03-10', from_station: '台北', to_station: '台中' },
+      })
+  );
+  assert(payload.itineraries.length >= 2, 'the 236 feeder and the metro feeder are listed');
+  for (const itinerary of payload.itineraries) {
+    assert(!itinerary.legs.some((leg: Payload) => leg.mode === 'thsr'), 'no feeder connects to the 08:24 train');
+  }
+  const earliestArrival = Math.min(
+    ...payload.itineraries.map((itinerary: Payload) => clock(itinerary.legs[itinerary.legs.length - 1].arrive))
+  );
+  assert(earliestArrival < clock('08:19'), 'the 236 feeder arrives before the 08:19 metro feeder');
+
+  const check = payload.booked_thsr_check;
+  eq(check.risk_level, 'at_risk', 'risk is at_risk');
+  assert(check.buffer_min < THSR_MIN_TRANSFER_MIN, 'the buffer of the check is under the minimum');
+  eq(
+    check.alternative_trains.map((t: Payload) => t.train_no).sort().join(','),
+    '0607,0609,0615',
+    'the 08:27 train is in the list'
+  );
+  for (const alternative of check.alternative_trains) {
+    assert(
+      clock(alternative.departure_time) - earliestArrival >= THSR_MIN_TRANSFER_MIN,
+      `alternative ${alternative.train_no} leaves at least 10 minutes after the fastest feeder arrives`
+    );
+  }
+  assert(check.suggested_action.includes('0607'), 'the action names the 08:27 train');
+  assert(check.suggested_action.includes('單點最快'), 'the action says which arrival the list starts from');
 });
 
 // ---------------------------------------------------------------------------

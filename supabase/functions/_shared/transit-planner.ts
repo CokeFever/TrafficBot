@@ -106,11 +106,59 @@ export interface PlanLeg {
   business_seat_status?: string;
 }
 
+/**
+ * A leg with its exact times, in minutes in the frame of departMin. The
+ * planner keeps the exact times for computeArrivalWindow, because a time
+ * rounded to the minute can hide a missed departure. An itinerary in the
+ * output has the HH:MM fields only.
+ */
+export interface ExactPlanLeg extends PlanLeg {
+  depart_at_min?: number;
+  arrive_at_min?: number;
+  /**
+   * [min, max] minutes of a walking leg, not rounded. walk_min_range has full
+   * minutes: a 30 m walk is [1, 1] there, and 0.33 to 0.43 minutes here.
+   */
+  walk_exact_min_range?: [number, number];
+}
+
 export interface PlanItinerary {
   legs: PlanLeg[];
+  /** Point estimate of the total minutes. */
   total_min: number;
+  /**
+   * [optimistic, conservative] total minutes. The conservative end is null
+   * when it has no upper bound. See computeArrivalWindow for the rules.
+   */
+  total_min_range: [number, number | null];
+  /** [optimistic, conservative] arrival as HH:MM (Asia/Taipei). */
+  arrival_time_range: [string, string | null];
+  /** One sentence that tells what the range includes and what it does not. */
+  uncertainty_basis: string;
   transfers: number;
   rank_reason: string;
+}
+
+export type ArrivalWindowFactor =
+  | 'walk'
+  | 'headway'
+  | 'fixed'
+  | 'upstream'
+  | 'missed'
+  | 'grace'
+  | 'last_service';
+
+/** Arrival interval of a list of legs, in the frame of departMin. */
+export interface ArrivalWindow {
+  earliest: number;
+  /**
+   * Null when the conservative case has no known vehicle: it misses a fixed
+   * departure or the vehicle of an upstream ETA, a realtime leg used the
+   * 1-minute grace, or its estimated-headway departure is after 24:30.
+   */
+  latest: number | null;
+  /** The causes of the interval, for uncertainty_basis. */
+  factors: ArrivalWindowFactor[];
 }
 
 export interface PlanItinerariesInput {
@@ -176,13 +224,26 @@ export interface PlanItinerariesResult {
 export interface WalkEstimate {
   distance_m: number;
   minutes: number;
+  /** Full minutes at 90 m/min, rounded down. At least 1 for a walk over 0 m. */
   min_minutes: number;
+  /** Full minutes at 70 m/min, rounded up. */
   max_minutes: number;
+  /** Minutes at 90 m/min, not rounded. */
+  min_minutes_exact: number;
+  /** Minutes at 70 m/min, not rounded. */
+  max_minutes_exact: number;
   method: string;
 }
 
 export interface BookedThsrAssessment {
+  /** Buffer of the point estimate. */
   buffer_min: number;
+  /**
+   * [conservative, optimistic] buffer. The conservative end is null when the
+   * feeder arrival has no upper bound.
+   */
+  buffer_min_range: [number | null, number];
+  /** The class of the conservative end. */
   risk_level: 'ok' | 'tight' | 'at_risk';
   suggested_action: string;
 }
@@ -259,6 +320,17 @@ export const DEFAULT_MAX_NODES = 4000;
 export const MAX_WALK_LIMIT_M = 1500;
 export const MAX_SCHEDULED_WAIT_MIN = 90;
 export const THSR_MIN_TRANSFER_MIN = 10;
+/** A realtime arrival is usable up to this many minutes after it. */
+const REALTIME_GRACE_MIN = 1;
+/** The planner boards a scheduled departure that is this much before the arrival. */
+const BOARDING_TOLERANCE_MIN = 1e-6;
+/** A time this near to a full minute is that minute when a range is rounded. */
+const FULL_MINUTE_TOLERANCE_MIN = 1e-3;
+/**
+ * Stops of one station key that are farther apart than this are separate
+ * nodes. See aggregateBusStops.
+ */
+export const BUS_STOP_CLUSTER_M = 15;
 /**
  * Planner estimates of the headway in minutes, by mode. They are fixed
  * values, not official headways and not timetable data.
@@ -295,20 +367,36 @@ export function haversine(lat1: number, lon1: number, lat2: number, lon2: number
 /**
  * Walking estimate: straight-line distance x1.35 detour factor at 80 m/min.
  * The range uses 70-90 m/min so callers can show an honest interval.
+ *
+ * min_minutes and max_minutes are full minutes for the output. The arrival
+ * interval uses the exact values: full minutes make a 16 to 50 m walk [1, 1],
+ * which is later than its point estimate and has no width.
  */
 export function walkEstimate(straightM: number): WalkEstimate {
   const distance = Math.max(0, Math.round((Number.isFinite(straightM) ? straightM : 0) * 1.35));
   if (distance === 0) {
-    return { distance_m: 0, minutes: 0, min_minutes: 0, max_minutes: 0, method: WALK_METHOD };
+    return {
+      distance_m: 0,
+      minutes: 0,
+      min_minutes: 0,
+      max_minutes: 0,
+      min_minutes_exact: 0,
+      max_minutes_exact: 0,
+      method: WALK_METHOD,
+    };
   }
   const minutes = distance / 80;
-  const minMinutes = Math.max(1, Math.floor(distance / 90));
-  const maxMinutes = Math.max(minMinutes, Math.ceil(distance / 70));
+  const minExact = distance / 90;
+  const maxExact = distance / 70;
+  const minMinutes = Math.max(1, Math.floor(minExact));
+  const maxMinutes = Math.max(minMinutes, Math.ceil(maxExact));
   return {
     distance_m: distance,
     minutes,
     min_minutes: minMinutes,
     max_minutes: maxMinutes,
+    min_minutes_exact: minExact,
+    max_minutes_exact: maxExact,
     method: WALK_METHOD,
   };
 }
@@ -533,9 +621,21 @@ export function combineFeederWithThsr(input: {
     standard_seat_status: train.standardSeatStatus,
     business_seat_status: train.businessSeatStatus,
   };
+  // The train time is fixed, so the arrival is the timetable arrival. The
+  // conservative end stays only when the conservative feeder arrival also
+  // keeps the 10-minute minimum. If not, the conservative case misses this
+  // train, and the time of the train after it is not known here.
+  const feederLatest = feeder.total_min_range[1];
+  const connects =
+    feederLatest !== null && thsrConnectionWait(departMin + feederLatest, train.depMin) !== null;
   return {
     legs: [...feeder.legs, leg],
     total_min: total,
+    total_min_range: [total, connects ? total : null],
+    arrival_time_range: [leg.arrive, connects ? leg.arrive : null],
+    uncertainty_basis:
+      `高鐵段為表定時刻，接駁的保守抵達須比發車早 ${THSR_MIN_TRANSFER_MIN} 分以上，` +
+      `否則保守情境趕不上此班、保守端為 null；接駁段${feeder.uncertainty_basis}`,
     transfers,
     rank_reason: `經${input.from.name}站轉高鐵 ${train.trainNo}，全程約 ${total} 分`,
   };
@@ -547,61 +647,139 @@ export function combineFeederWithThsr(input: {
  * StationID is the preferred station key. Stops without StationID fall back
  * to a stop-name + ~100 m coordinate grid key. The returned map is keyed by
  * scope-prefixed StopUID so city and intercity stops cannot collide.
+ *
+ * One station key can hold the stops on the two sides of a road. One node for
+ * both sides puts the node in the middle of the road, and the two directions
+ * of a route then board at the same point. The stops of a key are therefore
+ * put into clusters: a stop joins a cluster only when it is no more than
+ * BUS_STOP_CLUSTER_M (15 m) from each stop of that cluster. With more than
+ * one such cluster, it joins the one with the nearest centre. If there is
+ * none, it starts a cluster. Each cluster is one node at the mean position of
+ * its stops.
+ *
+ * Why 15 m: stops of different routes on the same side are usually at one
+ * pole or a few metres apart. Stops on opposite sides have a road and its
+ * pavements between them, which is usually more than 15 m. Two sides can
+ * still merge when they are that near, and the walking error is then no more
+ * than the same distance. Stops along one long bay can also split, which
+ * adds a short walk between the nodes of that bay.
+ *
+ * Why the limit is between each pair of stops, and why it is 15 m and not
+ * 30 m: a limit on the distance to the cluster centre lets the centre move
+ * with each stop that joins. A chain of stops at 0, 14, 21, 26, and 30 m then
+ * becomes one node, although its ends are 30 m apart. A pair limit of 30 m
+ * (2 x BUS_STOP_CLUSTER_M) does not split that chain, because its largest
+ * pair distance is 30 m. A pair limit of 15 m keeps the two properties that
+ * the rule gives: no two stops of a node are more than 15 m apart, and each
+ * stop is less than 15 m from its node (the node is the mean of stops that
+ * are all in 15 m of that stop).
+ *
+ * A key with one cluster keeps the ID of the key. A key with more clusters
+ * adds `:c1`, `:c2`, ... in the order of the cluster centres (latitude, then
+ * longitude). The IDs, positions, and the StopUID map do not depend on the
+ * order of the input. The order of `nodes` follows the first stop of each key.
+ *
+ * The split gives more nodes than one node for each key. The caps of
+ * filterPatternsTwoHop do not change: over the node cap, the filter removes
+ * the nodes that are farthest from the trip and gives its warning.
+ *
+ * Transfers between the clusters of one key: buildPlanGraph gives each
+ * cluster a walking edge to each other cluster of its key (see
+ * busClusterStationKey). These edges come before the nearest-node choice, so
+ * 12 or more nearer nodes cannot remove them. Limit that stays: the node cap
+ * of filterPatternsTwoHop can still remove one cluster of a key. Nobody then
+ * boards or alights at that cluster, and the filter gives its warning.
+ *
+ * Known limit: this rule has unit tests only. No check with live TDX data
+ * shows how often one StationID covers the two sides of a road. Do that check
+ * after the deployment.
  */
 export function aggregateBusStops(
   stops: BusStopRecord[],
   options?: { gridM?: number }
 ): AggregatedBusStops {
   const gridM = Math.max(10, options?.gridM ?? 100);
-  const stopUidToNode = new Map<string, string>();
-  const nodeMap = new Map<
-    string,
-    { id: string; name: string; latSum: number; lonSum: number; count: number }
-  >();
+  type Member = { uid: string; name: string; lat: number; lon: number };
+  const groups = new Map<string, Member[]>();
 
   for (const stop of stops) {
     if (!stop || !stop.stopUid || !stop.name) continue;
     if (!Number.isFinite(stop.lat) || !Number.isFinite(stop.lon)) continue;
     const stationId = String(stop.stationId ?? '').trim();
     const scope = String(stop.scope ?? '').trim();
-    let nodeId: string;
+    let key: string;
     if (stationId) {
-      nodeId = scope ? `bus:${scope}:station:${stationId}` : `bus:station:${stationId}`;
+      key = scope ? `bus:${scope}:station:${stationId}` : `bus:station:${stationId}`;
     } else {
       const cosLat = Math.cos((stop.lat * Math.PI) / 180) || 1;
       const gx = Math.round((stop.lon * 111320 * cosLat) / gridM);
       const gy = Math.round((stop.lat * 110540) / gridM);
-      nodeId = `bus:grid:${stop.name.trim()}:${gx}:${gy}`;
+      key = `bus:grid:${stop.name.trim()}:${gx}:${gy}`;
     }
-
-    stopUidToNode.set(scopedStopUid(scope, stop.stopUid), nodeId);
-    const existing = nodeMap.get(nodeId);
-    if (existing) {
-      existing.latSum += stop.lat;
-      existing.lonSum += stop.lon;
-      existing.count += 1;
-    } else {
-      nodeMap.set(nodeId, {
-        id: nodeId,
-        name: stop.name,
-        latSum: stop.lat,
-        lonSum: stop.lon,
-        count: 1,
-      });
-    }
+    const member: Member = {
+      uid: scopedStopUid(scope, stop.stopUid),
+      name: stop.name,
+      lat: stop.lat,
+      lon: stop.lon,
+    };
+    const group = groups.get(key);
+    if (group) group.push(member);
+    else groups.set(key, [member]);
   }
 
   const nodes: PlanStop[] = [];
-  for (const node of nodeMap.values()) {
-    nodes.push({
-      id: node.id,
-      name: node.name,
-      lat: node.latSum / node.count,
-      lon: node.lonSum / node.count,
-      kind: 'bus',
+  const stopUidToNode = new Map<string, string>();
+  for (const [key, members] of groups) {
+    // A fixed order of the stops makes the clusters independent of the input order.
+    members.sort(
+      (a, b) =>
+        a.lat - b.lat || a.lon - b.lon || a.uid.localeCompare(b.uid) || a.name.localeCompare(b.name)
+    );
+    const clusters: Array<{ lat: number; lon: number; members: Member[] }> = [];
+    for (const member of members) {
+      let nearest: (typeof clusters)[number] | undefined;
+      let nearestM = Infinity;
+      for (const cluster of clusters) {
+        const inReachOfEach = cluster.members.every(
+          (other) =>
+            haversine(member.lat, member.lon, other.lat, other.lon) <= BUS_STOP_CLUSTER_M
+        );
+        if (!inReachOfEach) continue;
+        const distanceM = haversine(member.lat, member.lon, cluster.lat, cluster.lon);
+        if (distanceM < nearestM) {
+          nearestM = distanceM;
+          nearest = cluster;
+        }
+      }
+      if (nearest) {
+        const count = nearest.members.length;
+        nearest.lat = (nearest.lat * count + member.lat) / (count + 1);
+        nearest.lon = (nearest.lon * count + member.lon) / (count + 1);
+        nearest.members.push(member);
+      } else {
+        clusters.push({ lat: member.lat, lon: member.lon, members: [member] });
+      }
+    }
+    clusters.sort(
+      (a, b) => a.lat - b.lat || a.lon - b.lon || a.members[0].uid.localeCompare(b.members[0].uid)
+    );
+    clusters.forEach((cluster, index) => {
+      const id = clusters.length === 1 ? key : `${key}:c${index + 1}`;
+      nodes.push({ id, name: cluster.members[0].name, lat: cluster.lat, lon: cluster.lon, kind: 'bus' });
+      for (const member of cluster.members) stopUidToNode.set(member.uid, id);
     });
   }
   return { nodes, stopUidToNode };
+}
+
+/**
+ * Station key of a bus node that is one of several clusters of that key: the
+ * node ID from aggregateBusStops without its `:c<n>` suffix. Undefined for
+ * each other node ID.
+ */
+export function busClusterStationKey(nodeId: string): string | undefined {
+  const match = /^(bus:.+):c\d+$/.exec(nodeId);
+  return match ? match[1] : undefined;
 }
 
 /**
@@ -1288,59 +1466,331 @@ export function mapMetroEtaToPatterns(input: {
 }
 
 /**
- * Booked THSR anchor check.
- * buffer >= 20 min: ok, 10-19: tight, <10 (including negative): at_risk.
+ * Minutes of an HH:MM leg time in the frame of departMin. A leg time has no
+ * date, so 00:10 after 23:50 is 1450, not 10. The result is the first minute
+ * with that clock time at or after `notBefore`.
  */
-export function assessBookedThsr(
-  feederArrivalMin: number,
-  thsrDepartureMin: number
-): BookedThsrAssessment {
-  const buffer = Math.round(thsrDepartureMin - feederArrivalMin);
-  if (buffer >= 20) {
-    return {
-      buffer_min: buffer,
-      risk_level: 'ok',
-      suggested_action: '接駁時間充裕，可依原計畫前往高鐵站。',
-    };
+function unwrapLegClock(hhmm: string, notBefore: number): number {
+  const clock = Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+  if (!Number.isFinite(clock)) return notBefore;
+  // A leg time is a rounded minute, so it can be before a fractional start.
+  const days = Math.ceil((Math.floor(notBefore) - clock) / 1440);
+  return clock + days * 1440;
+}
+
+/**
+ * Arrival interval [earliest, latest] of a list of legs. The point estimate
+ * of the planner is one value in this interval.
+ *
+ * Times: a leg from the planner has depart_at_min and arrive_at_min, and the
+ * interval uses them. The HH:MM fields and ride_min are rounded to the
+ * minute. A rounded ride of 9 minutes for 9.489 puts a conservative arrival
+ * of 08:21:29 at 08:21, and a departure at 08:21 then looks reachable. A leg
+ * without the exact times (a leg that the planner did not make) uses the
+ * HH:MM fields and ride_min.
+ *
+ * Each rule comes from the model of the planner. No rule adds a margin that
+ * the model does not have:
+ * - Start: [departMin, departMin].
+ * - Walk: add the walk at 90 and at 70 m/min. A leg from the planner has
+ *   walk_exact_min_range, which is not rounded. Full minutes make a 30 m walk
+ *   [1, 1]: the conservative end is then after a departure that the walk at
+ *   70 m/min gets, and the range has no width. A leg without the exact range
+ *   uses walk_min_range. A walk without a range adds its point duration to
+ *   both ends.
+ * - Ride with estimated_headway_min = h: the planner takes h/2 as the wait.
+ *   With vehicles h apart and an arrival at a random moment, the wait is
+ *   between 0 and h. The departure is [earliest at stop, latest at stop + h].
+ *   The planner uses an estimated headway until 24:30 only
+ *   (HEADWAY_SERVICE_END_MIN). If the latest departure is after 24:30, the
+ *   conservative case can be after the last vehicle, so `latest` is null.
+ * - Ride with wait_from_upstream_eta: a realtime ETA at an earlier stop gives
+ *   one vehicle, at the point departure. No vehicle is at the stop in the gap
+ *   before it, so the two ends depart with that vehicle and not before it.
+ *   The time is an estimate (ETA + ride), so it has no grace. If the latest
+ *   arrival at the stop is after that departure, the conservative case misses
+ *   the vehicle. The next vehicle is not known, so `latest` is null. An
+ *   estimated_headway_min on this leg is not used: it does not tell when the
+ *   next vehicle comes after the gap.
+ * - Ride with a realtime or scheduled departure: the departure is fixed. A
+ *   passenger who is early waits, so the wait absorbs the interval before it
+ *   and the optimistic end becomes the point arrival. The conservative end
+ *   departs at the later of the departure and the latest arrival at the stop.
+ *   If the latest arrival at the stop is after the departure (a realtime
+ *   departure keeps its 1-minute grace), the conservative case misses the
+ *   vehicle. The next vehicle is not known, so `latest` is null.
+ * - Ride with `grace`: the realtime ETA was before the point arrival at the
+ *   stop, and the planner boards inside the 1-minute grace. The vehicle can be
+ *   gone, so `latest` is null for each arrival time at the stop. The
+ *   optimistic end and the point estimate board the vehicle.
+ * - When `latest` is null, it stays null for each leg after that.
+ * - The ride time is the exact ride time of the leg. The interval does not
+ *   include a variation of the ride time (traffic, dwell) or a delay of a
+ *   scheduled departure.
+ */
+export function computeArrivalWindow(legs: ExactPlanLeg[], departMin: number): ArrivalWindow {
+  let earliest = departMin;
+  let latest: number | null = departMin;
+  // Point estimate of the planner, for a leg that has HH:MM times only.
+  let cursor = departMin;
+  const seen = new Set<ArrivalWindowFactor>();
+
+  for (const leg of legs) {
+    const exact =
+      typeof leg.depart_at_min === 'number' &&
+      Number.isFinite(leg.depart_at_min) &&
+      typeof leg.arrive_at_min === 'number' &&
+      Number.isFinite(leg.arrive_at_min)
+        ? { departAt: leg.depart_at_min, arriveAt: leg.arrive_at_min }
+        : null;
+    const departAt = exact ? exact.departAt : unwrapLegClock(leg.depart, cursor);
+    const arriveAt = exact ? exact.arriveAt : unwrapLegClock(leg.arrive, departAt);
+    cursor = arriveAt;
+
+    if (leg.type === 'walk') {
+      const duration = arriveAt - departAt;
+      const [walkMin, walkMax] =
+        leg.walk_exact_min_range ?? leg.walk_min_range ?? [duration, duration];
+      earliest += walkMin;
+      if (latest !== null) latest += walkMax;
+      if (walkMax > walkMin) seen.add('walk');
+      continue;
+    }
+
+    const rideMin = exact ? arriveAt - departAt : leg.ride_min ?? arriveAt - departAt;
+    const headway = leg.estimated_headway_min ?? 0;
+    if (leg.wait_from_upstream_eta) {
+      earliest = departAt + rideMin;
+      if (latest !== null && latest > departAt + BOARDING_TOLERANCE_MIN) {
+        latest = null;
+        seen.add('missed');
+      } else if (latest !== null) {
+        latest = departAt + rideMin;
+      }
+      seen.add('upstream');
+    } else if (leg.time_source === 'estimated') {
+      // A leg without a headway has no known wait. It adds its ride time only.
+      earliest += rideMin;
+      if (headway > 0) seen.add('headway');
+      if (
+        latest !== null &&
+        headway > 0 &&
+        latest + headway > HEADWAY_SERVICE_END_MIN + BOARDING_TOLERANCE_MIN
+      ) {
+        latest = null;
+        seen.add('last_service');
+      } else if (latest !== null) {
+        latest += headway + rideMin;
+      }
+    } else {
+      const graceMin = leg.time_source === 'realtime' ? REALTIME_GRACE_MIN : 0;
+      earliest = arriveAt;
+      if (leg.grace) {
+        // The ETA is before the point arrival at the stop. No conservative
+        // case is sure of this vehicle, also when the range before it is 0.
+        latest = null;
+        seen.add('grace');
+      } else if (latest !== null && latest > departAt + graceMin + BOARDING_TOLERANCE_MIN) {
+        latest = null;
+        seen.add('missed');
+      } else if (latest !== null) {
+        latest = Math.max(latest, departAt) + (arriveAt - departAt);
+      }
+      seen.add('fixed');
+    }
   }
-  if (buffer >= 10) {
-    return {
-      buffer_min: buffer,
-      risk_level: 'tight',
-      suggested_action: '轉乘時間偏緊，建議提早出門或改搭更早的接駁班次。',
-    };
-  }
-  if (buffer < 0) {
-    return {
-      buffer_min: buffer,
-      risk_level: 'at_risk',
-      suggested_action: '已錯過已訂班次或無法銜接，建議改搭其他班次（可改簽/候補），並確認接駁時間。',
-    };
-  }
+
+  const order: ArrivalWindowFactor[] = [
+    'walk',
+    'headway',
+    'fixed',
+    'upstream',
+    'missed',
+    'grace',
+    'last_service',
+  ];
+  return { earliest, latest, factors: order.filter((factor) => seen.has(factor)) };
+}
+
+const UNCERTAINTY_BASIS_TEXT: Record<ArrivalWindowFactor, string> = {
+  walk: '步行以 70–90 公尺/分計',
+  headway:
+    '估計班距段的候車為 0 至 estimated_headway_min 分（班距為規劃器估計值，單點估計取一半）',
+  fixed: '即時／表定段的發車時刻固定，早到的等候吸收前段誤差',
+  upstream: '上游即時 ETA 段只知道該班車，樂觀端與單點估計都搭該班、不早於該班發車',
+  missed:
+    '保守情境會錯過固定發車或上游即時 ETA 的班次，下一班時間未知，保守端為 null（無上界）',
+  grace:
+    '即時 ETA 早於抵達站牌的時間，單點估計靠 1 分鐘寬限（grace）搭上該班；該班可能已離站，下一班時間未知，保守端為 null（無上界）',
+  last_service:
+    '保守情境的估計班距發車時間晚於 24:30 的營運時段上限，可能已無班次，保守端為 null（無上界）',
+};
+
+/** The range fields of an itinerary, from its arrival interval. */
+function arrivalRangeFields(
+  window: ArrivalWindow,
+  departMin: number,
+  totalMin: number
+): Pick<PlanItinerary, 'total_min_range' | 'arrival_time_range' | 'uncertainty_basis'> {
+  // The interval has exact minutes. This is the only place that rounds it: the
+  // optimistic end goes down and the conservative end goes up to a full
+  // minute, so the conservative end is never before the exact time. The point
+  // estimate is rounded to the nearest minute. The min and max keep it in the
+  // range for a leg that has a range of full minutes only.
+  const optimistic = Math.max(
+    0,
+    Math.min(totalMin, Math.floor(window.earliest - departMin + FULL_MINUTE_TOLERANCE_MIN))
+  );
+  const conservative =
+    window.latest === null
+      ? null
+      : Math.max(totalMin, Math.ceil(window.latest - departMin - FULL_MINUTE_TOLERANCE_MIN));
+  const parts = window.factors.map((factor) => UNCERTAINTY_BASIS_TEXT[factor]);
   return {
-    buffer_min: buffer,
-    risk_level: 'at_risk',
-    suggested_action: '可能趕不上已訂班次，建議改搭更早接駁或評估改簽/候補。',
+    total_min_range: [optimistic, conservative],
+    arrival_time_range: [
+      formatHHMM(departMin + optimistic),
+      conservative === null ? null : formatHHMM(departMin + conservative),
+    ],
+    uncertainty_basis: `區間依據：${[...parts, '不含行車時間變異'].join('；')}。`,
   };
 }
 
-/** Downgrade a booked-THSR assessment when the feeder wait is a long headway estimate. */
-export function downgradeForUncertainWait(
-  assessment: BookedThsrAssessment,
-  longEstimatedHeadway: boolean
+const BOOKED_THSR_ACTION: Record<BookedThsrAssessment['risk_level'], string> = {
+  ok: '接駁時間充裕，可依原計畫前往高鐵站。',
+  tight: '轉乘時間偏緊，建議提早出門或改搭更早的接駁班次。',
+  at_risk: '可能趕不上已訂班次，建議改搭更早接駁或評估改簽/候補。',
+};
+
+function bookedThsrRisk(bufferMin: number): BookedThsrAssessment['risk_level'] {
+  if (bufferMin >= 20) return 'ok';
+  return bufferMin >= 10 ? 'tight' : 'at_risk';
+}
+
+/**
+ * Booked THSR anchor check.
+ * buffer >= 20 min: ok, 10-19: tight, <10 (including negative): at_risk.
+ *
+ * `feederArrivalWindow` is the arrival interval of the feeder. The class comes
+ * from its conservative end, because the point estimate alone hides a feeder
+ * that can be late. An interval without an upper bound is at_risk. Without
+ * the interval, the point estimate is the two ends.
+ *
+ * A negative point buffer has two cases. When the optimistic buffer is also
+ * negative, each case arrives after the departure, and the action says that
+ * the train is missed. When the optimistic buffer is 0 or more, the action
+ * says that the point estimate is late and gives the optimistic buffer. It
+ * does not say that the train is missed.
+ */
+export function assessBookedThsr(
+  feederArrivalMin: number,
+  thsrDepartureMin: number,
+  feederArrivalWindow?: Pick<ArrivalWindow, 'earliest' | 'latest'>
 ): BookedThsrAssessment {
-  if (!longEstimatedHeadway) return assessment;
-  const risk =
-    assessment.risk_level === 'ok'
-      ? 'tight'
-      : assessment.risk_level === 'tight'
-      ? 'at_risk'
-      : 'at_risk';
+  const buffer = Math.round(thsrDepartureMin - feederArrivalMin);
+  const window = feederArrivalWindow ?? { earliest: feederArrivalMin, latest: feederArrivalMin };
+  const optimistic = Math.max(buffer, Math.round(thsrDepartureMin - window.earliest));
+  const conservative =
+    window.latest === null ? null : Math.min(buffer, Math.round(thsrDepartureMin - window.latest));
+  const range: [number | null, number] = [conservative, optimistic];
+  const pointRisk = bookedThsrRisk(buffer);
+  const risk = conservative === null ? 'at_risk' : bookedThsrRisk(conservative);
+
+  if (buffer < 0) {
+    return {
+      buffer_min: buffer,
+      buffer_min_range: range,
+      risk_level: 'at_risk',
+      suggested_action:
+        optimistic < 0
+          ? '已錯過已訂班次或無法銜接，建議改搭其他班次（可改簽/候補），並確認接駁時間。'
+          : `單點估計會比高鐵發車晚 ${-buffer} 分抵達，很可能趕不上已訂班次；` +
+            `樂觀情境仍可在發車前 ${optimistic} 分抵達。建議改搭更早接駁，或改搭其他班次（可改簽/候補）。`,
+    };
+  }
+  if (risk === pointRisk) {
+    return {
+      buffer_min: buffer,
+      buffer_min_range: range,
+      risk_level: risk,
+      suggested_action: BOOKED_THSR_ACTION[risk],
+    };
+  }
+  const worstCase =
+    conservative === null
+      ? '可能錯過接駁班次，抵達時間無上界'
+      : conservative < 0
+      ? `會比高鐵發車晚 ${-conservative} 分抵達`
+      : `buffer 只剩 ${conservative} 分`;
   return {
-    ...assessment,
+    buffer_min: buffer,
+    buffer_min_range: range,
     risk_level: risk,
-    suggested_action: `${assessment.suggested_action} 接駁等待為班距估算，實際候車時間不確定。`,
+    suggested_action:
+      `單點估計 buffer ${buffer} 分，但接駁抵達時間不確定，保守情境${worstCase}。` +
+      BOOKED_THSR_ACTION[risk],
   };
+}
+
+/**
+ * The feeder for the booked-train check. `departMin` is the trip start and
+ * `thsrDepartureMin` is the departure of the booked train, in the same frame.
+ *
+ * 1. Candidates. A feeder connects when its point arrival is at least 10
+ *    minutes before the train (thsrConnectionWait, the rule of
+ *    combineFeederWithThsr). When one or more feeders connect, only they are
+ *    candidates. The check then describes a feeder that is in the THSR
+ *    itineraries, and it cannot report a missed train while another feeder
+ *    connects. When no feeder connects, each feeder is a candidate.
+ * 2. Order. A candidate whose conservative arrival is not after the train
+ *    departure comes first, with the largest conservative buffer (the earliest
+ *    conservative arrival) at the top. The other candidates have a
+ *    conservative case that does not get the train: the conservative arrival
+ *    is after the departure, or it has no upper bound. They are equal in that
+ *    respect, so the earlier point arrival comes first. A slow feeder that is
+ *    sure to be late does not come before a faster feeder without a bound.
+ * 3. Ties: the earlier point arrival, then the earlier conservative arrival.
+ *
+ * The fastest point estimate is not the criterion among feeders that keep the
+ * train in the conservative case: a feeder that is 2 minutes faster with a
+ * wait of 0 to 30 minutes is a worse plan for a booked train than a feeder
+ * with a fixed departure. The input order does not change.
+ */
+export function pickBookedFeeder(
+  feeders: PlanItinerary[],
+  departMin: number,
+  thsrDepartureMin: number
+): PlanItinerary | undefined {
+  const connecting = feeders.filter(
+    (feeder) => thsrConnectionWait(departMin + feeder.total_min, thsrDepartureMin) !== null
+  );
+  const candidates = connecting.length > 0 ? connecting : feeders;
+  const key = (feeder: PlanItinerary) => {
+    const conservative = feeder.total_min_range[1];
+    const latest = conservative === null ? Infinity : departMin + conservative;
+    return { latest, keepsTrain: latest <= thsrDepartureMin };
+  };
+  let best: PlanItinerary | undefined;
+  for (const feeder of candidates) {
+    if (!best) {
+      best = feeder;
+      continue;
+    }
+    const a = key(feeder);
+    const b = key(best);
+    let better: boolean;
+    if (a.keepsTrain !== b.keepsTrain) {
+      better = a.keepsTrain;
+    } else if (a.keepsTrain) {
+      better = a.latest < b.latest || (a.latest === b.latest && feeder.total_min < best.total_min);
+    } else {
+      better =
+        feeder.total_min < best.total_min ||
+        (feeder.total_min === best.total_min && a.latest < b.latest);
+    }
+    if (better) best = feeder;
+  }
+  return best;
 }
 
 /** Check whether a booked train stops at `to` after `from`. */
@@ -1737,8 +2187,12 @@ interface WalkEdge {
   minutes: number;
   distanceM: number;
   method: string;
+  /** Full minutes, for walk_min_range of the output. */
   minMinutes: number;
   maxMinutes: number;
+  /** Minutes that are not rounded, for the arrival interval. */
+  minExact: number;
+  maxExact: number;
 }
 
 interface Label {
@@ -1746,7 +2200,7 @@ interface Label {
   rides: number;
   arrival: number;
   cost: number;
-  legs: PlanLeg[];
+  legs: ExactPlanLeg[];
   firstPatternId: string | null;
   walkM: number;
   superseded?: boolean;
@@ -1788,6 +2242,17 @@ function endpoint(stop: PlanStop): PlanLegEndpoint {
   return { stopId: stop.id, name: stop.name, lat: stop.lat, lon: stop.lon };
 }
 
+/** The leg for the output: without the exact times of the planner. */
+function outputLeg(leg: ExactPlanLeg): PlanLeg {
+  const {
+    depart_at_min: _departAt,
+    arrive_at_min: _arriveAt,
+    walk_exact_min_range: _walkExact,
+    ...rest
+  } = leg;
+  return rest;
+}
+
 /** Effective walking limit in metres. Default 1000, never more than 1500. */
 export function clampMaxWalkM(raw: number | undefined): number {
   const value = raw ?? 1000;
@@ -1809,6 +2274,9 @@ function makeWalkEdge(
       method: TRANSFER_METHOD,
       minMinutes: Math.max(0, Math.ceil(override)),
       maxMinutes: Math.max(0, Math.ceil(override)),
+      // A table time is one value. The two ends are the point estimate.
+      minExact: override,
+      maxExact: override,
     };
   }
   const estimate = walkEstimate(straight);
@@ -1819,6 +2287,8 @@ function makeWalkEdge(
     method: estimate.method,
     minMinutes: estimate.min_minutes,
     maxMinutes: estimate.max_minutes,
+    minExact: estimate.min_minutes_exact,
+    maxExact: estimate.max_minutes_exact,
   };
 }
 
@@ -1871,11 +2341,15 @@ function offerNearest(list: Nearest, limit: number, index: number, d2: number): 
 /**
  * Walking neighbours of a stop: at most MAX_WALK_NEIGHBORS node indices.
  *
- * The order of selection is the forced nodes, then the nearest
+ * The order of selection is the forced nodes (the pairs of the transfer table,
+ * then the other clusters of the same bus station key), then the nearest
  * RAIL_NEIGHBOR_RESERVE rail nodes, then the nearest nodes of any kind. The
  * rail reserve keeps a station reachable from a stop that has 12 or more bus
- * stops nearer than the station. The search is exact inside `radiusM`: it
- * reads the grid ring by ring and has no scan limit.
+ * stops nearer than the station. The forced nodes do not use the slots of the
+ * rail reserve: only the first MAX_WALK_NEIGHBORS - RAIL_NEIGHBOR_RESERVE of
+ * them are used when the graph has rail nodes. A station key with 13 clusters
+ * or more does not hide the station next to it. The search is exact inside
+ * `radiusM`: it reads the grid ring by ring and has no scan limit.
  */
 function nearestWalkNodes(
   index: NodeIndex,
@@ -1921,7 +2395,9 @@ function nearestWalkNodes(
   const add = (i: number) => {
     if (i !== skip && chosen.length < MAX_WALK_NEIGHBORS && !chosen.includes(i)) chosen.push(i);
   };
-  forced.forEach(add);
+  // The transfer table can list a pair in the two directions, so a forced node
+  // can be in the list two times. Each node uses one slot of the limit.
+  Array.from(new Set(forced)).slice(0, MAX_WALK_NEIGHBORS - railLimit).forEach(add);
   rail.forEach((entry) => add(entry.index));
   all.forEach((entry) => add(entry.index));
   return chosen;
@@ -2022,7 +2498,36 @@ export function buildPlanGraph(input: PlanGraphInput): PlanGraph {
     forcedByIndex.set(b, [...(forcedByIndex.get(b) || []), a]);
   }
 
+  // The clusters of one bus station key also get a walking edge to one
+  // another, nearest first. A transfer between the two sides of a road must
+  // not depend on the other nodes that are near: 12 nearer nodes can fill the
+  // list of a stop. A cluster outside the walking radius is not forced: its
+  // edge is over the walking limit, and it must not use a slot. The forced
+  // nodes share the limit of MAX_WALK_NEIGHBORS, and nearestWalkNodes keeps
+  // the slots of the rail reserve free of them.
   const radiusM = walkSearchRadiusM(maxWalkM);
+  const radius2 = radiusM * radiusM;
+  const clustersByKey = new Map<string, number[]>();
+  nodes.forEach((node, i) => {
+    const key = node.kind === 'bus' ? busClusterStationKey(node.id) : undefined;
+    if (!key) return;
+    const list = clustersByKey.get(key);
+    if (list) list.push(i);
+    else clustersByKey.set(key, [i]);
+  });
+  for (const indices of clustersByKey.values()) {
+    if (indices.length < 2) continue;
+    for (const a of indices) {
+      const distance2 = (b: number): number =>
+        (nodeIndex.xs[b] - nodeIndex.xs[a]) ** 2 + (nodeIndex.ys[b] - nodeIndex.ys[a]) ** 2;
+      const siblings = indices
+        .filter((b) => b !== a && distance2(b) <= radius2)
+        .sort((b, c) => distance2(b) - distance2(c));
+      if (siblings.length === 0) continue;
+      forcedByIndex.set(a, [...(forcedByIndex.get(a) || []), ...siblings]);
+    }
+  }
+
   const walkAdj = new Map<string, WalkEdge[]>();
   nodes.forEach((from, i) => {
     // A stop walks to its nearest 12 nodes. The origin walks to each node in
@@ -2313,17 +2818,22 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
         const arrival = current.arrival + edge.minutes;
         const toStop = nodeOf(edge.to);
         const last = current.legs[current.legs.length - 1];
-        let legs: PlanLeg[];
+        let legs: ExactPlanLeg[];
         if (last?.type === 'walk') {
           // Consecutive walking edges are one walking leg.
-          const merged: PlanLeg = {
+          const merged: ExactPlanLeg = {
             ...last,
             to: endpoint(toStop),
             arrive: formatHHMM(arrival),
+            arrive_at_min: arrival,
             walk_m: (last.walk_m ?? 0) + edge.distanceM,
             walk_min_range: [
               (last.walk_min_range?.[0] ?? 0) + edge.minMinutes,
               (last.walk_min_range?.[1] ?? 0) + edge.maxMinutes,
+            ],
+            walk_exact_min_range: [
+              (last.walk_exact_min_range?.[0] ?? 0) + edge.minExact,
+              (last.walk_exact_min_range?.[1] ?? 0) + edge.maxExact,
             ],
             walk_method:
               last.walk_method === edge.method
@@ -2340,8 +2850,11 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
               to: endpoint(toStop),
               depart: formatHHMM(current.arrival),
               arrive: formatHHMM(arrival),
+              depart_at_min: current.arrival,
+              arrive_at_min: arrival,
               walk_m: edge.distanceM,
               walk_min_range: [edge.minMinutes, edge.maxMinutes],
+              walk_exact_min_range: [edge.minExact, edge.maxExact],
               walk_method: edge.method,
               time_source: 'estimated',
             },
@@ -2375,7 +2888,7 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
           let next: number | undefined;
           for (const d of pattern.departures!) {
             if (d.stopId !== stopId) continue;
-            if (d.departMin < current.arrival - 1e-6) continue;
+            if (d.departMin < current.arrival - BOARDING_TOLERANCE_MIN) continue;
             if (next === undefined || d.departMin < next) next = d.departMin;
           }
           const wait = next === undefined ? undefined : Math.max(0, next - current.arrival);
@@ -2487,7 +3000,7 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
             }
             // A realtime arrival applies when the passenger is at the stop no
             // later than one minute after it.
-            if (known !== undefined && current.arrival <= known + 1 + 1e-9) {
+            if (known !== undefined && current.arrival <= known + REALTIME_GRACE_MIN + 1e-9) {
               const knownWait = Math.max(0, known - current.arrival);
               // The data says that the next vehicle is too far away to use.
               if (knownWait > MAX_SCHEDULED_WAIT_MIN + 1e-9) continue;
@@ -2533,7 +3046,7 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
           const usesHeadway = !relaxed && waitSource === 'estimated' && !fromUpstream;
           const arrival = current.arrival + wait + rideMinutes;
           const newRides = current.rides + 1;
-          const rideLeg: PlanLeg = {
+          const rideLeg: ExactPlanLeg = {
             type: 'ride',
             mode: pattern.mode,
             routeName: pattern.routeName,
@@ -2542,6 +3055,8 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
             to: endpoint(alightStop),
             depart: formatHHMM(current.arrival + wait),
             arrive: formatHHMM(arrival),
+            depart_at_min: current.arrival + wait,
+            arrive_at_min: arrival,
             wait_min: Math.round(wait),
             ride_min: Math.round(rideMinutes),
             estimated_headway_min: usesHeadway ? pattern.estimatedHeadwayMin : undefined,
@@ -2588,9 +3103,11 @@ export function planItineraries(input: PlanItinerariesInput): PlanItinerariesRes
     }
 
     const label = result.label;
+    const totalMin = Math.max(0, Math.round(label.arrival - departMin));
     itineraries.push({
-      legs: label.legs,
-      total_min: Math.max(0, Math.round(label.arrival - departMin)),
+      legs: label.legs.map(outputLeg),
+      total_min: totalMin,
+      ...arrivalRangeFields(computeArrivalWindow(label.legs, departMin), departMin, totalMin),
       transfers: Math.max(0, label.rides - 1),
       rank_reason: '',
     });

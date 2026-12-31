@@ -8,7 +8,7 @@ import {
   combineFeederWithThsr,
   DEFAULT_MAX_NODES,
   DEFAULT_MAX_PATTERNS,
-  downgradeForUncertainWait,
+  computeArrivalWindow,
   ESTIMATED_HEADWAY_WARNING,
   filterPatternsTwoHop,
   formatHHMM,
@@ -21,8 +21,10 @@ import {
   MAX_WALK_NEIGHBORS,
   METRO_COVERAGE_WARNING,
   metroLineName,
+  pickBookedFeeder,
   pickThsrTrain,
   planItineraries,
+  RAIL_NEIGHBOR_RESERVE,
   resolveBusRouteStops,
   routeFamily,
   scopedStopUid,
@@ -30,6 +32,7 @@ import {
   selectTerminalAwareEta,
   traRouteFamily,
   walkEstimate,
+  type ExactPlanLeg,
   type NodeKind,
   type PlanItinerary,
   type PlanPattern,
@@ -918,7 +921,11 @@ Deno.test('realtime ETA: one ride away and back does not go around a blocked or 
 const THSR_FROM = { stopId: 'thsr:1000', name: '台北', lat: 25.0478, lon: 121.517 };
 const THSR_TO = { stopId: 'thsr:1040', name: '台中', lat: 24.112, lon: 120.616 };
 
-function feederItinerary(totalMin: number, rideCount: number): PlanItinerary {
+function feederItinerary(
+  totalMin: number,
+  rideCount: number,
+  range: [number, number | null] = [totalMin, totalMin]
+): PlanItinerary {
   const legs: PlanItinerary['legs'] = [];
   for (let i = 0; i < rideCount; i++) {
     legs.push({
@@ -945,7 +952,15 @@ function feederItinerary(totalMin: number, rideCount: number): PlanItinerary {
       time_source: 'estimated',
     });
   }
-  return { legs, total_min: totalMin, transfers: Math.max(0, rideCount - 1), rank_reason: '' };
+  return {
+    legs,
+    total_min: totalMin,
+    total_min_range: range,
+    arrival_time_range: [formatHHMM(480 + range[0]), range[1] === null ? null : formatHHMM(480 + range[1])],
+    uncertainty_basis: '區間依據：測試用。',
+    transfers: Math.max(0, rideCount - 1),
+    rank_reason: '',
+  };
 }
 
 Deno.test('THSR: a feeder must arrive at least 10 minutes before the train', () => {
@@ -1070,7 +1085,7 @@ Deno.test('maxTransfers limits the number of ride legs', () => {
   eq(rides(enough.itineraries[0]).length, 3, 'three rides');
 });
 
-Deno.test('booked THSR: buffer classes, stop order, and uncertain-wait downgrade', () => {
+Deno.test('booked THSR: buffer classes and stop order', () => {
   eq(assessBookedThsr(500, 525).risk_level, 'ok', '25-minute buffer');
   eq(assessBookedThsr(500, 515).risk_level, 'tight', '15-minute buffer');
   eq(assessBookedThsr(500, 505).risk_level, 'at_risk', '5-minute buffer');
@@ -1082,12 +1097,38 @@ Deno.test('booked THSR: buffer classes, stop order, and uncertain-wait downgrade
   eq(assessBookedTrainStopOrder(['1', '2', '3'], '1', '3'), 'ok', 'forward order');
   eq(assessBookedTrainStopOrder(['1', '2', '3'], '3', '1'), 'reverse', 'reverse order');
   eq(assessBookedTrainStopOrder(['1', '2'], '2', '9'), 'missing', 'missing station');
+});
 
-  const ok = assessBookedThsr(500, 525);
-  eq(downgradeForUncertainWait(ok, false).risk_level, 'ok', 'no downgrade without uncertainty');
-  eq(downgradeForUncertainWait(ok, true).risk_level, 'tight', 'ok becomes tight');
-  eq(downgradeForUncertainWait({ ...ok, risk_level: 'tight' }, true).risk_level, 'at_risk',
-    'tight becomes at_risk');
+Deno.test('booked THSR: the risk class comes from the conservative end of the buffer range', () => {
+  const point = assessBookedThsr(500, 525);
+  eq(point.buffer_min_range.join(','), '25,25', 'without an interval the two ends are the point buffer');
+
+  // Point buffer 25 (ok). The feeder can arrive between 495 and 518.
+  const late = assessBookedThsr(500, 525, { earliest: 495, latest: 518 });
+  eq(late.buffer_min, 25, 'the point buffer stays');
+  eq(late.buffer_min_range.join(','), '7,30', '[conservative, optimistic]');
+  eq(late.risk_level, 'at_risk', 'a conservative buffer of 7 minutes is at_risk');
+  assert(late.suggested_action.includes('不確定'), 'the action says that the arrival is not certain');
+  assert(late.suggested_action.includes('25') && late.suggested_action.includes('7'),
+    'the action gives the point buffer and the conservative buffer');
+
+  const tight = assessBookedThsr(500, 525, { earliest: 495, latest: 512 });
+  eq(tight.risk_level, 'tight', 'a conservative buffer of 13 minutes is tight');
+  assert(tight.suggested_action.includes('不確定'), 'tight from the range also says why');
+
+  const unbounded = assessBookedThsr(500, 525, { earliest: 495, latest: null });
+  eq(unbounded.buffer_min_range[0], null, 'no conservative buffer without an upper bound');
+  eq(unbounded.buffer_min_range[1], 30, 'the optimistic buffer stays');
+  eq(unbounded.risk_level, 'at_risk', 'no upper bound is at_risk');
+  assert(unbounded.suggested_action.includes('無上界'), 'the action says that there is no bound');
+
+  const same = assessBookedThsr(500, 525, { earliest: 498, latest: 503 });
+  eq(same.risk_level, 'ok', 'a conservative buffer of 22 minutes stays ok');
+  eq(same.suggested_action, point.suggested_action, 'no extra text when the class does not change');
+
+  const lateFeeder = assessBookedThsr(500, 525, { earliest: 495, latest: 530 });
+  eq(lateFeeder.buffer_min_range[0], -5, 'the conservative buffer can be negative');
+  eq(lateFeeder.risk_level, 'at_risk', 'a negative conservative buffer is at_risk');
 });
 
 // ---------------------------------------------------------------------------
@@ -1636,7 +1677,7 @@ Deno.test('bus nodes: StationID nodes carry the city, StopUID lookups carry the 
 Deno.test('bus nodes: stops without StationID share a 100 m name grid', () => {
   const byGrid = aggregateBusStops([
     { stopUid: 'A', stopId: '1', name: '同名站', lat: 25.0, lon: 121.5 },
-    { stopUid: 'B', stopId: '2', name: '同名站', lat: 25.0001, lon: 121.5001 },
+    { stopUid: 'B', stopId: '2', name: '同名站', lat: 25.00005, lon: 121.50005 },
     { stopUid: 'C', stopId: '3', name: '同名站', lat: 25.01, lon: 121.51 },
   ]);
   eq(byGrid.nodes.length, 2, 'near stops share a node, the far stop is separate');
@@ -2234,4 +2275,882 @@ Deno.test('bus ETA: SubRouteUID/SubRouteName isolates stopped branches and StopS
     mapped.blockedPatterns.some((b) => b.patternId === 'bus:Taipei:236-branch' && b.routeName === '236區'),
     'blocked pattern label uses SubRouteName'
   );
+});
+
+// ---------------------------------------------------------------------------
+// PR #1 review: the two sides of a road, and arrival ranges
+// ---------------------------------------------------------------------------
+
+/** Longitude that is `meters` east of 121.5 at latitude 25.0. */
+const east = (meters: number) => 121.5 + meters / (111194.93 * Math.cos((25.0 * Math.PI) / 180));
+
+/**
+ * One StationID with two stops on the west side of a road and two stops on
+ * the east side, 40 m apart. Route 5 goes north from the west side and comes
+ * back to the east side. The loop route stops at the two sides.
+ */
+function oppositeSides() {
+  const records = [
+    { stopUid: 'W1', stopId: 'W1', stationId: '500', name: '對向站', lat: 25.0, lon: 121.5, scope: 'Taipei' },
+    { stopUid: 'W2', stopId: 'W2', stationId: '500', name: '對向站', lat: 25.00003, lon: 121.5, scope: 'Taipei' },
+    { stopUid: 'E1', stopId: 'E1', stationId: '500', name: '對向站', lat: 25.0, lon: east(40), scope: 'Taipei' },
+    { stopUid: 'E2', stopId: 'E2', stationId: '500', name: '對向站', lat: 25.00003, lon: east(40), scope: 'Taipei' },
+    { stopUid: 'N1', stopId: 'N1', stationId: '600', name: '北端', lat: north(2000), lon: 121.5, scope: 'Taipei' },
+  ];
+  const aggregated = aggregateBusStops(records);
+  const west = aggregated.stopUidToNode.get('Taipei:W1')!;
+  const eastSide = aggregated.stopUidToNode.get('Taipei:E1')!;
+  const northEnd = aggregated.stopUidToNode.get('Taipei:N1')!;
+  const refs = [
+    { patternId: 'bus:5:0', scope: 'Taipei', routeName: '5', direction: 'outbound', nodeIds: [west, northEnd] },
+    { patternId: 'bus:5:1', scope: 'Taipei', routeName: '5', direction: 'inbound', nodeIds: [northEnd, eastSide] },
+    { patternId: 'bus:loop', scope: 'Taipei', routeName: '環線', direction: 'loop', nodeIds: [west, northEnd, eastSide] },
+  ];
+  return { records, aggregated, west, eastSide, northEnd, refs };
+}
+
+Deno.test('bus nodes: one StationID on the two sides of a road is two nodes', () => {
+  const { records, aggregated, west, eastSide } = oppositeSides();
+  const { nodes, stopUidToNode } = aggregated;
+  eq(nodes.length, 3, 'the west side, the east side, and the north end');
+  eq(west, 'bus:Taipei:station:500:c1', 'the west side is the first cluster');
+  eq(eastSide, 'bus:Taipei:station:500:c2', 'the east side is the second cluster');
+  eq(stopUidToNode.get('Taipei:W2'), west, 'the second west stop is on the west node');
+  eq(stopUidToNode.get('Taipei:E2'), eastSide, 'the second east stop is on the east node');
+  eq(stopUidToNode.get('Taipei:N1'), 'bus:Taipei:station:600', 'a key with one cluster keeps its ID');
+
+  const nodeOf = (id: string) => nodes.find((node) => node.id === id)!;
+  for (const record of records.slice(0, 4)) {
+    const node = nodeOf(stopUidToNode.get(`Taipei:${record.stopUid}`)!);
+    const offsetM = haversine(record.lat, record.lon, node.lat, node.lon);
+    assert(offsetM < 5, `${record.stopUid} is ${offsetM} m from its node, not in the middle of the road`);
+  }
+  assert(Math.abs(nodeOf(west).lon - 121.5) < 1e-9, 'the west node is on the west kerb');
+  assert(Math.abs(nodeOf(eastSide).lon - east(40)) < 1e-9, 'the east node is on the east kerb');
+  const acrossM = haversine(nodeOf(west).lat, nodeOf(west).lon, nodeOf(eastSide).lat, nodeOf(eastSide).lon);
+  assert(acrossM > 39 && acrossM < 41, `the nodes are ${acrossM} m apart`);
+
+  const snapshot = (result: ReturnType<typeof aggregateBusStops>) =>
+    JSON.stringify({
+      nodes: [...result.nodes].sort((a, b) => a.id.localeCompare(b.id)),
+      map: Array.from(result.stopUidToNode.entries()).sort((a, b) => a[0].localeCompare(b[0])),
+    });
+  const reversed = [...records].reverse();
+  const mixed = [records[3], records[0], records[4], records[2], records[1]];
+  eq(snapshot(aggregateBusStops(reversed)), snapshot(aggregated), 'a reversed input gives the same nodes');
+  eq(snapshot(aggregateBusStops(mixed)), snapshot(aggregated), 'a mixed input gives the same nodes');
+});
+
+Deno.test('bus ETA: an ETA of one side of a road does not go to the other side', () => {
+  const { aggregated, west, eastSide, refs } = oppositeSides();
+  const map = (records: Parameters<typeof mapBusEtaToPatterns>[0]['records']) =>
+    mapBusEtaToPatterns({ records, patterns: refs, stopUidToNode: aggregated.stopUidToNode, nowMin: 480 })
+      .realtimeDepartures;
+
+  const outbound = map([
+    { scope: 'Taipei', routeName: '5', direction: 'outbound', stopUid: 'W1', estimateMin: 3 },
+  ]);
+  eq(Object.keys(outbound).join(','), `bus:5:0:${west}`, 'only the outbound pattern at the west node');
+  eq(outbound[`bus:5:0:${west}`], 483, 'with its arrival');
+
+  // The loop route stops at the two sides. An ETA of the east stop is not an
+  // ETA of the west stop.
+  const loop = map([
+    { scope: 'Taipei', routeName: '環線', direction: 'loop', stopUid: 'E2', estimateMin: 4 },
+  ]);
+  eq(Object.keys(loop).join(','), `bus:loop:${eastSide}`, 'only the east node of the loop');
+  eq(loop[`bus:loop:${west}`], undefined, 'the west boarding has no ETA from the east stop');
+});
+
+Deno.test('walking: the first walk goes to the side of the road where the bus stops', () => {
+  const { aggregated, west, eastSide, northEnd, refs } = oppositeSides();
+  const mapped = mapBusEtaToPatterns({
+    records: [
+      { scope: 'Taipei', routeName: '5', direction: 'outbound', stopUid: 'W1', estimateMin: 3 },
+      { scope: 'Taipei', routeName: '5', direction: 'inbound', stopUid: 'E1', estimateMin: 1 },
+    ],
+    patterns: refs,
+    stopUidToNode: aggregated.stopUidToNode,
+    nowMin: 480,
+  });
+  // The origin is 30 m west of the west kerb, 70 m from the east kerb.
+  const result = planItineraries({
+    stops: aggregated.nodes,
+    patterns: [
+      pattern({ id: 'bus:5:0', routeName: '5', direction: 'outbound', stops: seq(west, northEnd) }),
+      pattern({ id: 'bus:5:1', routeName: '5', direction: 'inbound', stops: seq(northEnd, eastSide) }),
+    ],
+    origin: { lat: 25.0, lon: east(-30) },
+    destination: { lat: north(2000), lon: 121.5 },
+    departMin: 480,
+    nowMin: 480,
+    maxTransfers: 0,
+    realtimeDepartures: mapped.realtimeDepartures,
+  });
+  const itinerary = result.itineraries[0];
+  assert(itinerary, 'an itinerary exists');
+  const walk = itinerary.legs[0];
+  const ride = rides(itinerary)[0];
+  eq(walk.type, 'walk', 'the first leg is a walk');
+  eq(walk.to.stopId, west, 'the walk ends at the west node');
+  assert(Math.abs(walk.to.lon - 121.5) < 1e-9, 'the walk ends on the west kerb, not in the road');
+  assert((walk.walk_m ?? 0) < 50, `the walk is ${walk.walk_m} m: 30 m x1.35, not the 50 m to the middle`);
+  eq(ride.from.stopId, west, 'the boarding is at the west node');
+  eq(ride.direction, 'outbound', 'on the outbound pattern');
+  eq(ride.time_source, 'realtime', 'with the realtime ETA of the west stop');
+  eq(ride.depart, '08:03', 'which is the 3-minute ETA, not the 1-minute ETA of the east stop');
+});
+
+/** Origin 400 m south of A (a 540 m walk, 6 to 8 minutes). The ride A→B is 9 minutes. */
+function rangeTrip(patternPartial: Partial<PlanPattern>, extra: Partial<Parameters<typeof planItineraries>[0]> = {}) {
+  const result = planItineraries({
+    stops: [stop('A', 25.0, 121.5), stop('B', north(3000), 121.5)],
+    patterns: [pattern({ id: 'bus:r', stops: seq('A', 'B'), ...patternPartial })],
+    origin: { lat: north(-400), lon: 121.5 },
+    destination: { lat: north(3000), lon: 121.5 },
+    departMin: 480,
+    maxTransfers: 0,
+    ...extra,
+  });
+  const itinerary = result.itineraries[0];
+  assert(itinerary, 'an itinerary exists');
+  return itinerary;
+}
+
+Deno.test('arrival range: an estimated-headway wait is between 0 and the headway', () => {
+  const itinerary = rangeTrip({ estimatedHeadwayMin: 10 });
+  const walk = itinerary.legs[0];
+  const ride = rides(itinerary)[0];
+  eq(walk.walk_min_range!.join(','), '6,8', 'the walk is 6 to 8 minutes');
+  eq(ride.estimated_headway_min, 10, 'the wait is a headway estimate');
+  eq(ride.ride_min, 9, 'the ride is 9 minutes');
+  eq(itinerary.total_min, 21, 'point estimate: 6.75 walk + 5 wait + 9 ride');
+  eq(itinerary.total_min_range.join(','), '15,27', 'optimistic 6+0+9, conservative 8+10+9');
+  const [optimistic, conservative] = itinerary.total_min_range;
+  eq(
+    conservative! - optimistic,
+    ride.estimated_headway_min! + (walk.walk_min_range![1] - walk.walk_min_range![0]),
+    'the width is the headway plus the width of the walk'
+  );
+  eq(itinerary.arrival_time_range.join(','), '08:15,08:27', 'the same range as clock times');
+  assert(itinerary.uncertainty_basis.includes('estimated_headway_min'), 'the basis names the headway');
+  assert(itinerary.uncertainty_basis.includes('70–90'), 'the basis names the walking speeds');
+  assert(itinerary.uncertainty_basis.includes('不含行車時間變異'), 'the basis says what is not included');
+});
+
+Deno.test('arrival range: a fixed departure absorbs the range before it, or has no bound when missed', () => {
+  // The walk gets to A between 08:06 and 08:08. The bus leaves at 08:15.
+  const absorbed = rangeTrip({ departures: [{ stopId: 'A', departMin: 495 }] });
+  eq(rides(absorbed)[0].time_source, 'scheduled', 'a scheduled departure');
+  eq(absorbed.total_min, 24, 'point estimate: 08:15 + 9');
+  eq(absorbed.total_min_range.join(','), '24,24', 'the wait absorbs the walking range');
+  eq(absorbed.arrival_time_range.join(','), '08:24,08:24', 'one arrival time');
+  assert(absorbed.uncertainty_basis.includes('吸收'), 'the basis says that the wait absorbs the range');
+
+  // The bus leaves at 08:07. The point estimate gets it at 08:06:45. A slow walk does not.
+  const missed = rangeTrip({ departures: [{ stopId: 'A', departMin: 487 }] });
+  eq(rides(missed)[0].depart, '08:07', 'the point estimate boards the 08:07 bus');
+  eq(missed.total_min, 16, 'point estimate: 08:07 + 9');
+  eq(missed.total_min_range[0], 16, 'the optimistic end is the point arrival');
+  eq(missed.total_min_range[1], null, 'the conservative end has no bound');
+  eq(missed.arrival_time_range[0], '08:16', 'optimistic arrival');
+  eq(missed.arrival_time_range[1], null, 'no conservative arrival');
+  assert(missed.uncertainty_basis.includes('null'), 'the basis says why the end is null');
+
+  // A realtime bus at 08:07:12 keeps the 1-minute grace of the planner. The
+  // point estimate boards at 08:07:12 and arrives at 08:16:12. A slow walk
+  // (540 m at 70 m/min) is at A at 08:07:43, boards in the grace, and arrives
+  // at 08:16:43. The range has exact times, so its ends are 16 (rounded down)
+  // and 17 (rounded up).
+  const realtime = rangeTrip({}, { nowMin: 480, realtimeDepartures: { 'bus:r:A': 487.2 } });
+  eq(rides(realtime)[0].time_source, 'realtime', 'a realtime departure');
+  eq(rides(realtime)[0].grace, undefined, 'the point estimate is at A before the bus: no grace');
+  eq(realtime.total_min, 16, 'point estimate: 08:07:12 + 9');
+  eq(realtime.total_min_range.join(','), '16,17', 'an arrival at 08:07:43 is inside the grace');
+});
+
+Deno.test('arrival range: leg times after midnight, and a wait from an upstream ETA', () => {
+  const end = { stopId: 'x', name: 'x', lat: 25.0, lon: 121.5 };
+  const walk = (depart: string, arrive: string, range: [number, number]): PlanItinerary['legs'][number] => ({
+    type: 'walk', from: end, to: end, depart, arrive, walk_min_range: range, time_source: 'estimated',
+  });
+  const ride = (
+    depart: string,
+    arrive: string,
+    rideMin: number,
+    more: Partial<PlanItinerary['legs'][number]>
+  ): PlanItinerary['legs'][number] => ({
+    type: 'ride', mode: 'bus', from: end, to: end, depart, arrive, ride_min: rideMin,
+    time_source: 'estimated', ...more,
+  });
+
+  // Start 23:50. Walk 4 to 6 minutes, then a 12-minute headway and a 20-minute ride.
+  const night = [
+    walk('23:50', '23:55', [4, 6]),
+    ride('00:01', '00:21', 20, { estimated_headway_min: 12 }),
+  ];
+  const beforeTrain = computeArrivalWindow(night, 1430);
+  eq(beforeTrain.earliest, 1454, 'earliest 23:54 + 20, in minutes after the first midnight');
+  eq(beforeTrain.latest, 1468, 'latest 23:56 + 12 + 20');
+
+  // A scheduled train at 00:40 is after the latest arrival of 00:28.
+  const caught = computeArrivalWindow(
+    [...night, ride('00:40', '01:10', 30, { time_source: 'scheduled' })],
+    1430
+  );
+  eq(caught.earliest, 1510, 'the train arrives at 01:10');
+  eq(caught.latest, 1510, '00:40 is not read as a time before 23:50');
+
+  // A scheduled train at 00:25 is before the latest arrival of 00:28.
+  const lost = computeArrivalWindow(
+    [...night, ride('00:25', '00:55', 30, { time_source: 'scheduled' }), walk('00:55', '00:58', [2, 4])],
+    1430
+  );
+  eq(lost.earliest, 1497, 'optimistic: the 00:25 train + 30 + 2');
+  eq(lost.latest, null, 'no bound, and the walk after the train keeps null');
+  assert(lost.factors.includes('missed'), 'the cause is a missed fixed departure');
+
+  // An upstream ETA puts the first bus at 08:20. No earlier departure is possible.
+  const upstream = computeArrivalWindow(
+    [walk('08:00', '08:06', [5, 7]), ride('08:20', '08:30', 10, { wait_from_upstream_eta: true })],
+    480
+  );
+  eq(upstream.earliest, 510, 'earliest is the 08:20 bus + 10');
+  eq(upstream.latest, 510, 'latest is the same bus: the walk ends before 08:20');
+  assert(upstream.factors.includes('upstream'), 'the basis names the upstream ETA');
+});
+
+Deno.test('THSR: a conservative feeder arrival inside the 10-minute minimum has no upper bound', () => {
+  // Trip start 08:00. The train leaves at 09:00 and arrives at 10:00.
+  const combine = (range: [number, number | null]) =>
+    combineFeederWithThsr({
+      feeder: feederItinerary(40, 1, range),
+      departMin: 480,
+      maxTransfers: 2,
+      from: THSR_FROM,
+      to: THSR_TO,
+      train: { trainNo: '0621', depMin: 540, arrMin: 600 },
+    })!;
+
+  // The point estimate arrives at 08:40. The conservative arrival is 08:52.
+  const atRisk = combine([35, 52]);
+  eq(atRisk.total_min, 120, 'the point estimate still gets the train');
+  eq(atRisk.total_min_range.join(','), '120,', 'the conservative end is null: 8 minutes is under the minimum');
+  eq(atRisk.total_min_range[1], null, 'null, not a number');
+  eq(atRisk.arrival_time_range[0], '10:00', 'the optimistic arrival is the timetable arrival');
+  eq(atRisk.arrival_time_range[1], null, 'no conservative arrival');
+  assert(atRisk.uncertainty_basis.includes('null'), 'the basis says why');
+
+  const safe = combine([35, 50]);
+  eq(safe.total_min_range.join(','), '120,120', 'a conservative arrival at 08:50 keeps the 10 minutes');
+  eq(safe.arrival_time_range.join(','), '10:00,10:00', 'the timetable arrival at the two ends');
+
+  eq(combine([35, null]).total_min_range[1], null, 'a feeder without an upper bound stays without one');
+});
+
+// ---------------------------------------------------------------------------
+// Codex red-team review: exact times, upstream ETA, last service, stop
+// clusters, walking edges between clusters, and the booked-train feeder
+// ---------------------------------------------------------------------------
+
+const LEG_END = { stopId: 'x', name: 'x', lat: 25.0, lon: 121.5 };
+const walkLeg = (depart: string, arrive: string, range: [number, number]): ExactPlanLeg => ({
+  type: 'walk', from: LEG_END, to: LEG_END, depart, arrive, walk_min_range: range, time_source: 'estimated',
+});
+const rideLeg = (
+  depart: string,
+  arrive: string,
+  rideMin: number,
+  more: Partial<ExactPlanLeg>
+): ExactPlanLeg => ({
+  type: 'ride', mode: 'bus', from: LEG_END, to: LEG_END, depart, arrive, ride_min: rideMin,
+  time_source: 'estimated', ...more,
+});
+
+Deno.test('arrival range: a rounded ride time does not hide a missed fixed departure', () => {
+  // 08:00 at A. Bus A→B: estimated headway 12, ride 9.489 minutes (3163 m at
+  // 20 km/h). The conservative case waits 12 minutes and is at B at 08:21:29.
+  // The train leaves B at 08:21 and arrives at 08:31. A ride that is rounded
+  // to 9 minutes puts the conservative case at B at 08:21:00, on the train.
+  const result = planItineraries({
+    stops: [stop('A', 25.0, 121.5), stop('B', north(3163), 121.5), stop('C', north(20000), 121.5, 'tra')],
+    patterns: [
+      pattern({ id: 'bus:r', estimatedHeadwayMin: 12, stops: seq('A', 'B') }),
+      pattern({
+        id: 'tra:1',
+        mode: 'tra',
+        estimatedHeadwayMin: 0,
+        departures: [{ stopId: 'B', departMin: 501 }],
+        stops: [{ stopId: 'B', seq: 1, departMin: 501 }, { stopId: 'C', seq: 2, arriveMin: 511 }],
+      }),
+    ],
+    origin: { lat: 25.0, lon: 121.5 },
+    destination: { lat: north(20000), lon: 121.5 },
+    departMin: 480,
+    maxTransfers: 1,
+  });
+  const itinerary = result.itineraries[0];
+  assert(itinerary, 'an itinerary exists');
+  const [bus, train] = rides(itinerary);
+  eq(bus.estimated_headway_min, 12, 'the bus wait is a 12-minute headway estimate');
+  eq(bus.ride_min, 9, 'the leg shows the 9.489-minute ride as 9 minutes');
+  eq(train.depart, '08:21', 'the point estimate boards the 08:21 train');
+  eq(itinerary.total_min, 31, 'point estimate: the train arrives at 08:31');
+  eq(itinerary.total_min_range[0], 31, 'the optimistic end is the train arrival');
+  eq(itinerary.total_min_range[1], null, 'the conservative case is at B at 08:21:29, after the 08:21 train');
+  eq(itinerary.arrival_time_range[1], null, 'no conservative arrival');
+  assert(itinerary.uncertainty_basis.includes('null'), 'the basis says why the end is null');
+  for (const leg of itinerary.legs) {
+    assert(!('depart_at_min' in leg) && !('arrive_at_min' in leg), 'the output has no exact-time field');
+  }
+
+  // A booked train 30 minutes after the point arrival is not "ok".
+  const [optimistic, conservative] = itinerary.total_min_range;
+  const check = assessBookedThsr(480 + itinerary.total_min, 541, {
+    earliest: 480 + optimistic,
+    latest: conservative === null ? null : 480 + conservative,
+  });
+  eq(check.buffer_min, 30, 'the point buffer is 30 minutes');
+  eq(check.risk_level, 'at_risk', 'the feeder can miss its train, so the rating is at_risk');
+
+  // The same two rides as legs with exact times.
+  const exact = computeArrivalWindow(
+    [
+      rideLeg('08:06', '08:15', 9, { estimated_headway_min: 12, depart_at_min: 486, arrive_at_min: 495.489 }),
+      rideLeg('08:21', '08:31', 10, { time_source: 'scheduled', depart_at_min: 501, arrive_at_min: 511 }),
+    ],
+    480
+  );
+  eq(exact.earliest, 511, 'optimistic: the 08:21 train');
+  eq(exact.latest, null, 'conservative: 08:00 + 12 + 9.489 is after 08:21');
+  assert(exact.factors.includes('missed'), 'the cause is a missed fixed departure');
+});
+
+Deno.test('arrival range: a conservative arrival after the vehicle of an upstream ETA has no bound', () => {
+  // The upstream ETA puts the only known bus at the stop at 08:20. The walk
+  // ends between 08:15 and 08:21.
+  const late = computeArrivalWindow(
+    [walkLeg('08:00', '08:18', [15, 21]), rideLeg('08:20', '08:30', 10, { wait_from_upstream_eta: true })],
+    480
+  );
+  eq(late.earliest, 510, 'optimistic: the 08:20 bus + 10');
+  eq(late.latest, null, 'conservative: at the stop at 08:21, after the 08:20 bus');
+  assert(late.factors.includes('upstream') && late.factors.includes('missed'), 'the basis names the two causes');
+
+  // A headway on the leg does not make an upper bound for the next bus.
+  const withHeadway = computeArrivalWindow(
+    [
+      walkLeg('08:00', '08:18', [15, 21]),
+      rideLeg('08:20', '08:30', 10, { wait_from_upstream_eta: true, estimated_headway_min: 10 }),
+    ],
+    480
+  );
+  eq(withHeadway.latest, null, 'the next bus after the gap is not known');
+
+  // The bus is at the stop at 08:20:24. No end departs at 08:20:00, in the gap.
+  const exact = computeArrivalWindow(
+    [
+      walkLeg('08:00', '08:06', [5, 7]),
+      rideLeg('08:20', '08:30', 10, { wait_from_upstream_eta: true, depart_at_min: 500.4, arrive_at_min: 510.4 }),
+    ],
+    480
+  );
+  assert(Math.abs(exact.earliest - 510.4) < 1e-9, `optimistic is ${exact.earliest}: the 08:20:24 bus + 10`);
+  assert(exact.latest !== null && Math.abs(exact.latest - 510.4) < 1e-9, 'conservative is the same bus');
+});
+
+Deno.test('arrival range: a slow walk and the upstream-ETA bus are compared with exact walking times', () => {
+  // The route runs A→B→C. B is 1 km from A, a ride of 3 minutes. The origin is
+  // 700 m from B: a 945 m walk. The walk is 10.5 minutes at 90 m/min, 11.8
+  // minutes for the point estimate, and 13.5 minutes at 70 m/min. The output
+  // shows the range as the full minutes 10 to 14.
+  const trip = (etaAtA: number) => {
+    const result = planItineraries({
+      stops: [stop('A', 25.0, 121.5), stop('B', north(1000), 121.5), stop('C', north(4000), 121.5)],
+      patterns: [pattern({ id: 'bus:r', estimatedHeadwayMin: 2, stops: seq('A', 'B', 'C') })],
+      origin: { lat: north(1700), lon: 121.5 },
+      destination: { lat: north(4000), lon: 121.5 },
+      departMin: 480,
+      nowMin: 480,
+      maxTransfers: 0,
+      realtimeDepartures: { 'bus:r:A': etaAtA },
+    });
+    const itinerary = result.itineraries[0];
+    assert(itinerary, 'an itinerary exists');
+    const walk = itinerary.legs[0];
+    const ride = rides(itinerary)[0];
+    eq(walk.walk_m, 945, 'the walk to B is 945 m');
+    eq(walk.walk_min_range!.join(','), '10,14', 'the output range of the walk is 10 to 14 full minutes');
+    assert(!('walk_exact_min_range' in walk), 'the output has no exact walking range');
+    eq(ride.from.stopId, 'B', 'the boarding is at B');
+    eq(ride.wait_from_upstream_eta, true, 'the boarding time comes from the ETA at A');
+    assert(itinerary.uncertainty_basis.includes('上游'), 'the basis names the upstream ETA');
+    return { itinerary, ride };
+  };
+
+  // The next bus is at A at 08:10:42 and at B at 08:13:42. The slow walk is at
+  // B at 08:13:30 and gets the bus. A walk of 14 full minutes is at B at
+  // 08:14:00, after the bus: it reports no bound for a bus that the walk at
+  // 70 m/min gets.
+  const caught = trip(490.7);
+  eq(caught.ride.depart, '08:14', 'the bus is at B at 08:13:42');
+  eq(caught.itinerary.total_min, 23, 'point estimate: 08:13:42 + 9');
+  // The optimistic walk is at B at 08:10:30. It boards the 08:13:42 bus, not a
+  // bus in the gap before it, and arrives at 08:22:42.
+  eq(caught.itinerary.total_min_range[0], 22, 'the optimistic end is 08:13:42 + 9, rounded down');
+  eq(caught.itinerary.total_min_range[1], 23, 'the conservative case gets the same bus: 08:22:42, rounded up');
+  eq(caught.itinerary.arrival_time_range.join(','), '08:22,08:23', 'the range as clock times');
+  assert(!caught.itinerary.uncertainty_basis.includes('null'), 'the basis does not report a missed bus');
+
+  // The next bus is at A at 08:10:18 and at B at 08:13:18. The slow walk is at
+  // B at 08:13:30, after the bus.
+  const missed = trip(490.3);
+  eq(missed.ride.depart, '08:13', 'the bus is at B at 08:13:18');
+  eq(missed.itinerary.total_min, 22, 'point estimate: 08:13:18 + 9');
+  eq(missed.itinerary.total_min_range[0], 22, 'the optimistic end is 08:13:18 + 9, rounded down');
+  eq(missed.itinerary.total_min_range[1], null, 'the conservative case misses the bus and has no bound');
+  eq(missed.itinerary.arrival_time_range[1], null, 'no conservative arrival');
+  assert(missed.itinerary.uncertainty_basis.includes('null'), 'the basis says why the end is null');
+});
+
+Deno.test('arrival range: a conservative headway departure after 24:30 has no bound', () => {
+  // At the stop at 00:23 with a 12-minute headway. The point estimate boards
+  // at 00:29. The conservative departure is 00:35, after the 24:30 limit.
+  const lastBus = computeArrivalWindow(
+    [rideLeg('00:29', '00:39', 10, { estimated_headway_min: 12 })],
+    1463
+  );
+  eq(lastBus.earliest, 1473, 'optimistic: 00:23 + 10');
+  eq(lastBus.latest, null, 'conservative: 00:23 + 12 is after 24:30');
+  assert(lastBus.factors.includes('last_service'), 'the cause is the end of service');
+
+  // At the stop at 00:18: the conservative departure is 00:30, at the limit.
+  const inService = computeArrivalWindow(
+    [rideLeg('00:24', '00:34', 10, { estimated_headway_min: 12 })],
+    1458
+  );
+  eq(inService.latest, 1480, 'a conservative departure at 24:30 keeps its bound');
+
+  // The same trip from the planner: at A at 00:23, a 9-minute ride to B.
+  const result = planItineraries({
+    stops: [stop('A', 25.0, 121.5), stop('B', north(3000), 121.5)],
+    patterns: [pattern({ id: 'bus:r', estimatedHeadwayMin: 12, stops: seq('A', 'B') })],
+    origin: { lat: 25.0, lon: 121.5 },
+    destination: { lat: north(3000), lon: 121.5 },
+    departMin: 1463,
+    maxTransfers: 0,
+  });
+  const itinerary = result.itineraries[0];
+  assert(itinerary, 'the point estimate still has a bus at 00:29');
+  eq(rides(itinerary)[0].depart, '00:29', 'the point estimate boards at 00:29');
+  eq(itinerary.total_min, 15, 'point estimate: 6 wait + 9 ride');
+  eq(itinerary.total_min_range[0], 9, 'optimistic: no wait');
+  eq(itinerary.total_min_range[1], null, 'conservative: no bus is sure after 24:30');
+  eq(itinerary.arrival_time_range[1], null, 'no conservative arrival');
+  assert(itinerary.uncertainty_basis.includes('24:30'), 'the basis names the service limit');
+});
+
+Deno.test('bus nodes: a chain of stops does not move the cluster centre across the road', () => {
+  // One StationID with stops at 0, 14, 21, 26, and 30 m. Each stop is no more
+  // than 15 m from the mean of the stops before it, so a centre rule makes one
+  // node of the full 30 m.
+  const offsets = [0, 14, 21, 26, 30];
+  const records = offsets.map((m) => ({
+    stopUid: `P${m}`, stopId: `P${m}`, stationId: '700', name: '鏈式站', lat: 25.0, lon: east(m), scope: 'Taipei',
+  }));
+  const { nodes, stopUidToNode } = aggregateBusStops(records);
+  const nodeIdOf = (m: number) => stopUidToNode.get(`Taipei:P${m}`)!;
+  eq(nodes.length, 2, 'the chain is two nodes');
+  eq(nodeIdOf(0), 'bus:Taipei:station:700:c1', 'the stop at 0 m is in the first cluster');
+  eq(nodeIdOf(14), 'bus:Taipei:station:700:c1', 'the stop at 14 m is with the stop at 0 m');
+  eq(nodeIdOf(21), 'bus:Taipei:station:700:c2', 'the stop at 21 m is 21 m from the stop at 0 m: a new cluster');
+  eq(nodeIdOf(26), 'bus:Taipei:station:700:c2', 'the stop at 26 m is with the stop at 21 m');
+  eq(nodeIdOf(30), 'bus:Taipei:station:700:c2', 'the stop at 30 m is with the stop at 21 m');
+  assert(nodeIdOf(0) !== nodeIdOf(30), 'the two ends, 30 m apart, are not one node');
+
+  for (const a of records) {
+    const node = nodes.find((n) => n.id === stopUidToNode.get(`Taipei:${a.stopUid}`))!;
+    const offsetM = haversine(a.lat, a.lon, node.lat, node.lon);
+    assert(offsetM < 15, `${a.stopUid} is ${offsetM} m from its node`);
+    for (const b of records) {
+      if (stopUidToNode.get(`Taipei:${a.stopUid}`) !== stopUidToNode.get(`Taipei:${b.stopUid}`)) continue;
+      const pairM = haversine(a.lat, a.lon, b.lat, b.lon);
+      assert(pairM <= 15, `${a.stopUid} and ${b.stopUid} are ${pairM} m apart in one node`);
+    }
+  }
+
+  const reversed = aggregateBusStops([...records].reverse());
+  eq(
+    offsets.map((m) => reversed.stopUidToNode.get(`Taipei:P${m}`)).join(','),
+    offsets.map(nodeIdOf).join(','),
+    'a reversed input gives the same clusters'
+  );
+});
+
+Deno.test('walking: the clusters of one station key keep their walking edge among 12 nearer nodes', () => {
+  // c1 and c2 are the two clusters of one station key, 30 m apart. 14 stops of
+  // other stations are 1 to 14 m west of c1, so the 12 nearest nodes of c1 do
+  // not include c2. The nearest nodes of each of the 14 stops do not include
+  // c2. Route A ends at c1 and route B starts at c2.
+  const c1 = 'bus:Taipei:station:800:c1';
+  const c2 = 'bus:Taipei:station:800:c2';
+  const others = Array.from({ length: 14 }, (_, i) =>
+    stop(`bus:Taipei:station:9${String(i).padStart(2, '0')}`, 25.0, east(-(i + 1)))
+  );
+  const stops = [
+    stop('X', north(-3000), 121.5),
+    stop(c1, 25.0, 121.5),
+    stop(c2, 25.0, east(30)),
+    stop('Y', north(3000), east(30)),
+    ...others,
+  ];
+  const patterns = [
+    pattern({ id: 'bus:A', routeName: 'A', stops: seq('X', c1) }),
+    pattern({ id: 'bus:B', routeName: 'B', stops: seq(c2, 'Y') }),
+  ];
+  const origin = { lat: north(-3000), lon: 121.5 };
+
+  const graph = buildPlanGraph({ stops, patterns, origin });
+  const edgesFrom = (id: string) => (graph.walkAdj.get(id) || []).map((edge) => edge.to);
+  eq(edgesFrom(c1).length, MAX_WALK_NEIGHBORS, 'c1 has the full 12 walking edges');
+  assert(edgesFrom(c1).includes(c2), 'c1 walks to c2');
+  assert(edgesFrom(c2).includes(c1), 'c2 walks to c1');
+  for (const other of others) {
+    assert(!edgesFrom(other.id).includes(c2), `${other.id} is not a way around to c2`);
+  }
+
+  const result = planItineraries({
+    stops,
+    patterns,
+    origin,
+    destination: { lat: north(3000), lon: east(30) },
+    departMin: 480,
+    maxTransfers: 1,
+  });
+  const itinerary = result.itineraries[0];
+  assert(itinerary, 'the transfer between the two clusters gives an itinerary');
+  eq(rides(itinerary).map((leg) => leg.routeName).join('>'), 'A>B', 'route A, then route B');
+  const transfer = itinerary.legs.find((leg) => leg.type === 'walk' && leg.from.stopId === c1);
+  assert(transfer, 'a walk starts at c1');
+  eq(transfer.to.stopId, c2, 'and ends at c2');
+  assert((transfer.walk_m ?? 0) < 50, `the walk is ${transfer.walk_m} m: 30 m x1.35`);
+});
+
+Deno.test('booked THSR: the check uses the feeder with the largest conservative buffer', () => {
+  // Trip start 08:00. [optimistic, conservative] minutes to the station. The
+  // train leaves at 08:45, and each feeder here keeps the 10-minute minimum.
+  const pick = (list: PlanItinerary[]) => pickBookedFeeder(list, 480, 525);
+  const fast = feederItinerary(20, 1, [18, 40]);
+  const steady = feederItinerary(30, 1, [28, 32]);
+  const unbounded = feederItinerary(15, 1, [14, null]);
+  const feeders = [unbounded, fast, steady];
+  eq(pick(feeders), steady, 'the earliest conservative arrival, not the fastest point estimate');
+  eq(feeders.map((f) => f.total_min).join(','), '15,20,30', 'the input order does not change');
+  eq(pick([unbounded, fast]), fast, 'a feeder without an upper bound comes last');
+  eq(pick([feederItinerary(31, 1, [28, 32]), steady]), steady,
+    'equal conservative arrivals: the earlier point arrival');
+  eq(pick([feederItinerary(25, 1, [20, null]), unbounded]), unbounded,
+    'no feeder with a bound: the earlier point arrival');
+  eq(pick([]), undefined, 'no feeder');
+
+  const assess = (feeder: PlanItinerary) => {
+    const [optimistic, conservative] = feeder.total_min_range;
+    return assessBookedThsr(480 + feeder.total_min, 525, {
+      earliest: 480 + optimistic,
+      latest: conservative === null ? null : 480 + conservative,
+    });
+  };
+  eq(assess(fast).risk_level, 'at_risk', 'the fastest feeder has a conservative buffer of 5 minutes');
+  eq(assess(steady).risk_level, 'tight', 'the chosen feeder has a conservative buffer of 13 minutes');
+});
+
+Deno.test('booked THSR: a late point estimate is not called missed when the optimistic case connects', () => {
+  // The train leaves at 08:15. The point arrival is 08:20. The feeder can
+  // arrive between 08:10 and 08:40.
+  const pointLate = assessBookedThsr(500, 495, { earliest: 490, latest: 520 });
+  eq(pointLate.buffer_min, -5, 'the point estimate is 5 minutes late');
+  eq(pointLate.buffer_min_range.join(','), '-25,5', '[conservative, optimistic]');
+  eq(pointLate.risk_level, 'at_risk', 'a late point estimate is at_risk');
+  assert(!pointLate.suggested_action.includes('已錯過'), 'the action does not say that the train is missed');
+  assert(pointLate.suggested_action.includes('樂觀'), 'the action names the optimistic case');
+  assert(pointLate.suggested_action.includes('改搭'), 'the action still suggests another plan');
+
+  // The optimistic arrival is also after the departure.
+  const missed = assessBookedThsr(500, 495, { earliest: 497, latest: 520 });
+  eq(missed.buffer_min_range[1], -2, 'the optimistic buffer is negative');
+  assert(missed.suggested_action.includes('已錯過'), 'each case is late: the train is missed');
+});
+
+// ---------------------------------------------------------------------------
+// AGY review, second round: the feeder of the booked-train check, the forced
+// walking neighbours, exact walking times, and the grace
+// ---------------------------------------------------------------------------
+
+/** The booked-train check of one feeder. Trip start 08:00. */
+function bookedCheck(feeder: PlanItinerary, thsrDepartureMin: number) {
+  const [optimistic, conservative] = feeder.total_min_range;
+  return assessBookedThsr(480 + feeder.total_min, thsrDepartureMin, {
+    earliest: 480 + optimistic,
+    latest: conservative === null ? null : 480 + conservative,
+  });
+}
+
+Deno.test('booked THSR: the check uses a feeder that connects when one connects (counter-example A)', () => {
+  // Trip start 08:00. The train leaves at 08:50.
+  // Plan 1: point arrival 08:25, no conservative bound. It connects.
+  // Plan 2: arrival 08:54 to 08:56. It is after the train in each case.
+  const plan1 = feederItinerary(25, 1, [24, null]);
+  const plan2 = feederItinerary(55, 1, [54, 56]);
+  const combine = (feeder: PlanItinerary) =>
+    combineFeederWithThsr({
+      feeder,
+      departMin: 480,
+      maxTransfers: 2,
+      from: THSR_FROM,
+      to: THSR_TO,
+      train: { trainNo: '0621', depMin: 530, arrMin: 590 },
+    });
+  assert(combine(plan1) !== null, 'plan 1 + THSR is an itinerary');
+  eq(combine(plan2), null, 'plan 2 + THSR is not an itinerary');
+
+  // The rule "earliest conservative arrival" alone takes plan 2: 08:56 is
+  // before "no bound". The check then says that the train is missed, next to
+  // an itinerary that gets the train with plan 1.
+  eq(pickBookedFeeder([plan1, plan2], 480, 530), plan1, 'the check uses the feeder that connects');
+  eq(pickBookedFeeder([plan2, plan1], 480, 530), plan1, 'the input order does not change the choice');
+  const check = bookedCheck(plan1, 530);
+  eq(check.buffer_min, 25, 'the point buffer of plan 1');
+  eq(check.buffer_min_range[0], null, 'the conservative buffer has no bound: null at index 0');
+  eq(check.buffer_min_range[1], 26, 'the optimistic buffer is at index 1');
+  eq(check.risk_level, 'at_risk', 'no conservative bound is at_risk');
+  assert(!check.suggested_action.includes('已錯過'), 'the check does not say that the train is missed');
+  assert(bookedCheck(plan2, 530).suggested_action.includes('已錯過'), 'a check on plan 2 says that the train is missed');
+
+  // Among the feeders that connect, the largest conservative buffer.
+  const plan3 = feederItinerary(30, 1, [28, 35]);
+  eq(pickBookedFeeder([plan1, plan2, plan3], 480, 530), plan3,
+    'a feeder that connects and keeps the train in the conservative case comes first');
+  // Plan 4 connects (point arrival 08:38), but its conservative arrival is
+  // 09:00, after the train. It does not come before the faster plan 1.
+  const plan4 = feederItinerary(38, 1, [36, 60]);
+  eq(pickBookedFeeder([plan4, plan1], 480, 530), plan1,
+    'a conservative arrival after the departure is not better than no bound');
+});
+
+Deno.test('booked THSR: with no feeder that connects, a late feeder is not before a faster one (counter-example B)', () => {
+  // Trip start 08:00. The train leaves at 08:30. No feeder keeps the 10 minutes.
+  // Plan 1: point arrival 08:25, no conservative bound.
+  // Plan 2: arrival 08:54 to 08:56, after the train in each case.
+  const plan1 = feederItinerary(25, 1, [24, null]);
+  const plan2 = feederItinerary(55, 1, [54, 56]);
+  eq(pickBookedFeeder([plan1, plan2], 480, 510), plan1, 'the faster feeder without a bound');
+  eq(pickBookedFeeder([plan2, plan1], 480, 510), plan1, 'the input order does not change the choice');
+  const check = bookedCheck(plan1, 510);
+  eq(check.buffer_min, 5, 'the point buffer is 5 minutes: short, not missed');
+  eq(check.risk_level, 'at_risk', 'under 10 minutes is at_risk');
+  assert(!check.suggested_action.includes('已錯過'), 'the check does not say that the train is missed');
+  assert(bookedCheck(plan2, 510).suggested_action.includes('已錯過'), 'a check on plan 2 says that the train is missed');
+
+  // Two feeders that are late in the conservative case: the earlier point arrival.
+  const late = feederItinerary(40, 1, [38, 45]);
+  eq(pickBookedFeeder([plan2, late], 480, 510), late, 'the earlier point arrival of two late feeders');
+  // A feeder whose conservative arrival (08:29) is before the departure comes first.
+  const sure = feederItinerary(27, 1, [26, 29]);
+  eq(pickBookedFeeder([plan1, plan2, sure], 480, 510), sure,
+    'a conservative arrival before the departure comes before a faster feeder without a bound');
+});
+
+Deno.test('walking neighbours: a station key with 14 clusters keeps the rail neighbours', () => {
+  // One station key has 14 clusters in a row, 20 m apart. The metro station M
+  // is 300 m north of the first cluster. Each cluster has 13 clusters of its
+  // key: without a limit they fill the 12 walking edges, and no cluster walks
+  // to M. Route A ends at the first cluster, and the metro runs M→Z.
+  const cluster = (n: number) => `bus:Taipei:station:810:c${n}`;
+  const clusterIds = Array.from({ length: 14 }, (_, i) => cluster(i + 1));
+  const stops = [
+    stop('X', north(-3000), 121.5),
+    ...clusterIds.map((id, i) => stop(id, 25.0, east(20 * i))),
+    stop('M', north(300), 121.5, 'metro'),
+    stop('Z', north(5300), 121.5, 'metro'),
+  ];
+  const patterns = [
+    pattern({ id: 'bus:A', routeName: 'A', stops: seq('X', cluster(1)) }),
+    pattern({ id: 'metro:M', mode: 'metro', routeName: 'M', stops: seq('M', 'Z') }),
+  ];
+  const origin = { lat: north(-3000), lon: 121.5 };
+
+  const graph = buildPlanGraph({ stops, patterns, origin });
+  const edgesFrom = (id: string) => (graph.walkAdj.get(id) || []).map((edge) => edge.to);
+  const forcedLimit = MAX_WALK_NEIGHBORS - RAIL_NEIGHBOR_RESERVE;
+  eq(forcedLimit, 8, 'the clusters of the key get 8 of the 12 slots');
+  for (const id of clusterIds) {
+    eq(edgesFrom(id).length, MAX_WALK_NEIGHBORS, `${id} has the full 12 walking edges`);
+    assert(edgesFrom(id).includes('M'), `${id} walks to the metro station`);
+  }
+  // The first cluster keeps its nearest 8 clusters: c2 to c9.
+  for (let n = 2; n <= 1 + forcedLimit; n++) {
+    assert(edgesFrom(cluster(1)).includes(cluster(n)), `c1 walks to c${n}`);
+  }
+
+  const result = planItineraries({
+    stops,
+    patterns,
+    origin,
+    destination: { lat: north(5300), lon: 121.5 },
+    departMin: 480,
+    maxTransfers: 1,
+  });
+  const itinerary = result.itineraries[0];
+  assert(itinerary, 'the transfer from the bus to the metro gives an itinerary');
+  eq(rides(itinerary).map((leg) => leg.routeName).join('>'), 'A>M', 'route A, then the metro');
+  const transfer = itinerary.legs.find((leg) => leg.type === 'walk' && leg.from.stopId === cluster(1));
+  assert(transfer, 'a walk starts at the first cluster');
+  eq(transfer.to.stopId, 'M', 'and ends at the metro station');
+});
+
+Deno.test('walking neighbours: a cluster of the same key outside the walking radius does not use a slot', () => {
+  // The station key of c1 has 10 more clusters 3 km away. Their edges are over
+  // the walking limit. As forced nodes they use 10 of the 12 slots of c1, and
+  // c1 then has 2 walking edges. 12 stops of other stations are 10 to 120 m
+  // from c1.
+  const c1 = 'bus:Taipei:station:820:c1';
+  const far = Array.from({ length: 10 }, (_, i) =>
+    stop(`bus:Taipei:station:820:c${i + 2}`, north(3000), east(20 * i))
+  );
+  const near = Array.from({ length: 12 }, (_, i) =>
+    stop(`bus:Taipei:station:83${String(i).padStart(2, '0')}`, 25.0, east(-10 * (i + 1)))
+  );
+  const graph = buildPlanGraph({
+    stops: [stop(c1, 25.0, 121.5), ...far, ...near],
+    patterns: [],
+    origin: { lat: 25.0, lon: 121.5 },
+  });
+  const edges = (graph.walkAdj.get(c1) || []).map((edge) => edge.to);
+  eq(edges.length, MAX_WALK_NEIGHBORS, 'c1 has the full 12 walking edges');
+  // The origin node at the same point takes one slot; the other 11 go to
+  // the nearest near stops, not to the far clusters.
+  eq(edges.slice().sort().join(","), ["__origin__", ...near.slice(0, 11).map((s) => s.id)].sort().join(","), "the edges go to the origin and the 11 nearest stops");
+  for (const s of far) assert(!edges.includes(s.id), `${s.id} is 3 km away and has no edge`);
+  // The far clusters are near to one another and keep their edges.
+  const farEdges = (graph.walkAdj.get(far[0].id) || []).map((edge) => edge.to);
+  eq(farEdges.length, 9, 'a far cluster walks to the 9 other far clusters');
+});
+
+Deno.test('arrival range: a short walk uses its exact time, not a full minute', () => {
+  // 20 m from the origin to A is a 27 m walk: 18 s at 90 m/min, 20 s for the
+  // point estimate, and 23 s at 70 m/min. The output range is [1, 1] minutes.
+  const estimate = walkEstimate(20);
+  eq(estimate.distance_m, 27, '20 m x1.35');
+  eq(`${estimate.min_minutes},${estimate.max_minutes}`, '1,1', 'the range of full minutes has no width');
+  assert(Math.abs(estimate.min_minutes_exact - 27 / 90) < 1e-12, 'the exact minimum is 0.3 minutes');
+  assert(Math.abs(estimate.max_minutes_exact - 27 / 70) < 1e-12, 'the exact maximum is 0.386 minutes');
+  assert(
+    estimate.min_minutes_exact < estimate.minutes && estimate.minutes < estimate.max_minutes_exact,
+    'the exact range has the point estimate inside it'
+  );
+
+  const trip = (patternPartial: Partial<PlanPattern>) => {
+    const result = planItineraries({
+      stops: [stop('A', 25.0, 121.5), stop('B', north(3000), 121.5)],
+      patterns: [pattern({ id: 'bus:r', stops: seq('A', 'B'), ...patternPartial })],
+      origin: { lat: north(-20), lon: 121.5 },
+      destination: { lat: north(3000), lon: 121.5 },
+      departMin: 480,
+      maxTransfers: 0,
+    });
+    const itinerary = result.itineraries[0];
+    assert(itinerary, 'an itinerary exists');
+    const walk = itinerary.legs[0];
+    eq(walk.type, 'walk', 'the first leg is the walk to A');
+    eq(walk.walk_m, 27, 'a 27 m walk');
+    eq(walk.walk_min_range!.join(','), '1,1', 'the output keeps the range of full minutes');
+    assert(!('walk_exact_min_range' in walk), 'the output has no exact walking range');
+    return itinerary;
+  };
+
+  // The bus leaves A at 08:00:36 and arrives at 08:09:36. The walk at 70 m/min
+  // is at A at 08:00:23. A walk of 1 full minute is at A at 08:01:00, after
+  // the bus, and reports no bound.
+  const scheduled = trip({ departures: [{ stopId: 'A', departMin: 480.6 }] });
+  eq(rides(scheduled)[0].time_source, 'scheduled', 'a scheduled departure');
+  eq(scheduled.total_min, 10, 'point estimate: 08:00:36 + 9');
+  eq(scheduled.total_min_range.join(','), '9,10', 'the conservative case gets the bus');
+  eq(scheduled.arrival_time_range.join(','), '08:09,08:10', 'the range as clock times');
+  assert(!scheduled.uncertainty_basis.includes('null'), 'the basis does not report a missed bus');
+  assert(scheduled.uncertainty_basis.includes('70–90'), 'the basis names the walking speeds');
+
+  // A 10-minute estimated headway: 0.3 + 0 + 9 to 0.386 + 10 + 9 minutes. A
+  // walk of 1 full minute gives 10 for the optimistic end, which is later
+  // than the walk at 90 m/min.
+  const headway = trip({ estimatedHeadwayMin: 10 });
+  eq(headway.total_min, 14, 'point estimate: 0.34 walk + 5 wait + 9 ride');
+  eq(headway.total_min_range.join(','), '9,20', 'optimistic 9.3 rounded down, conservative 19.4 rounded up');
+  assert(headway.uncertainty_basis.includes('70–90'), 'the basis names the walking speeds');
+
+  // The same legs with exact times. The exact range has priority.
+  const exactWalk: ExactPlanLeg = {
+    ...walkLeg('08:00', '08:00', [1, 1]),
+    walk_m: 27,
+    walk_exact_min_range: [27 / 90, 27 / 70],
+    depart_at_min: 480,
+    arrive_at_min: 480 + 27 / 80,
+  };
+  const bus = rideLeg('08:01', '08:10', 9, { time_source: 'scheduled', depart_at_min: 480.6, arrive_at_min: 489.6 });
+  const exact = computeArrivalWindow([exactWalk, bus], 480);
+  assert(exact.latest !== null && Math.abs(exact.latest - 489.6) < 1e-9, 'conservative: the 08:00:36 bus');
+  assert(exact.factors.includes('walk'), 'the walk is a cause of the range');
+  assert(!exact.factors.includes('missed'), 'no missed departure');
+  // A leg without the exact range uses the full minutes.
+  const { walk_exact_min_range: _exactRange, ...roundedWalk } = exactWalk;
+  const rounded = computeArrivalWindow([roundedWalk, bus], 480);
+  eq(rounded.latest, null, 'a walk of 1 full minute is after the 08:00:36 bus');
+});
+
+Deno.test('arrival range: a leg that used the grace has no conservative bound', () => {
+  // At the stop at 08:00:00 with no range before it. The realtime ETA was
+  // before 08:00, and the planner boards inside the 1-minute grace.
+  const graceRide = rideLeg('08:00', '08:10', 10, {
+    time_source: 'realtime', grace: true, depart_at_min: 480, arrive_at_min: 490,
+  });
+  const grace = computeArrivalWindow([graceRide], 480);
+  eq(grace.earliest, 490, 'the optimistic end boards the vehicle');
+  eq(grace.latest, null, 'the vehicle can be gone: no conservative bound');
+  assert(grace.factors.includes('grace'), 'the cause is the grace');
+  assert(!grace.factors.includes('missed'), 'it is not reported as a late arrival at the stop');
+
+  const next = computeArrivalWindow([graceRide, walkLeg('08:10', '08:13', [2, 4])], 480);
+  eq(next.latest, null, 'the legs after it keep null');
+
+  // The same leg without the grace keeps its bound.
+  const { grace: _grace, ...plainRide } = graceRide;
+  eq(computeArrivalWindow([plainRide], 480).latest, 490, 'a realtime leg without the grace has a bound');
+
+  // The planner: the origin is at stop A. The bus was at A at 07:59:30.
+  const trip = (realtimeArrival: number) => {
+    const result = planItineraries({
+      stops: [stop('A', 25.0, 121.5), stop('B', 25.01, 121.5)],
+      patterns: [pattern({ id: 'bus:eta', stops: seq('A', 'B') })],
+      origin: ORIGIN,
+      destination: { lat: 25.01, lon: 121.5 },
+      departMin: 480,
+      nowMin: 480,
+      maxTransfers: 0,
+      realtimeDepartures: { 'bus:eta:A': realtimeArrival },
+    });
+    const itinerary = result.itineraries[0];
+    assert(itinerary, 'an itinerary exists');
+    return itinerary;
+  };
+  const late = trip(479.5);
+  eq(rides(late)[0].grace, true, 'the leg used the grace');
+  eq(late.total_min, 3, 'point estimate: a 3.3-minute ride with no wait');
+  eq(late.total_min_range[0], 3, 'the optimistic end is the point arrival');
+  eq(late.total_min_range[1], null, 'the conservative end is null');
+  eq(late.arrival_time_range[1], null, 'no conservative arrival');
+  assert(late.uncertainty_basis.includes('grace'), 'the basis names the grace');
+  assert(late.uncertainty_basis.includes('null'), 'the basis says why the end is null');
+
+  const onTime = trip(485);
+  eq(rides(onTime)[0].grace, undefined, 'a bus that has not come has no grace note');
+  eq(onTime.total_min_range.join(','), '8,9', 'the 08:05 bus + 3.3 minutes, with a bound');
 });

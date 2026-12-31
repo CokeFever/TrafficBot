@@ -20,7 +20,6 @@ import {
   combineFeederWithThsr,
   DEFAULT_MAX_NODES,
   DEFAULT_MAX_PATTERNS,
-  downgradeForUncertainWait,
   ETA_STOP_NAMES_PER_FEED,
   ESTIMATED_HEADWAY_MIN,
   ESTIMATED_HEADWAY_WARNING,
@@ -31,6 +30,7 @@ import {
   mapMetroEtaToPatterns,
   MAX_SCHEDULED_WAIT_MIN,
   METRO_COVERAGE_WARNING,
+  pickBookedFeeder,
   pickThsrTrain,
   planItineraries,
   resolveBusRouteStops,
@@ -3143,7 +3143,9 @@ export class TdxApiClient {
           standard_seat_status: train.standard_seat_status,
           business_seat_status: train.business_seat_status,
           feeder_arrival_time: null,
+          feeder_arrival_time_range: null,
           buffer_min: null,
+          buffer_min_range: null,
           risk_level: 'unknown',
           suggested_action: '上車站不在北北基接駁範圍，請自行確認前往車站時間。',
           thsr_status_source: THSR_STATUS_SOURCE,
@@ -4068,7 +4070,9 @@ export class TdxApiClient {
       };
       if (feederResult.itineraries.length === 0) {
         check.feeder_arrival_time = null;
+        check.feeder_arrival_time_range = null;
         check.buffer_min = null;
+        check.buffer_min_range = null;
         check.risk_level = 'unknown';
         check.suggested_action = '查無可行的北北基接駁方案，請自行預留前往高鐵站時間。';
         const reason = failureReason(feederResult.reason);
@@ -4086,31 +4090,68 @@ export class TdxApiClient {
         };
       }
 
-      // The check uses the feeder that arrives first.
-      const bestFeeder = feederResult.itineraries.reduce((a, b) =>
+      const fastestFeeder = feederResult.itineraries.reduce((a, b) =>
         b.total_min < a.total_min ? b : a
       );
-      const feederArrival = departMin + bestFeeder.total_min;
       const bookedDayOffset = dayDiff(booked.date, departDate);
       const anchoredTrain = {
         ...train,
         _depMin: train._depMin + bookedDayOffset * 1440,
         _arrMin: train._arrMin + bookedDayOffset * 1440,
       };
-      const assessment = assessBookedThsr(feederArrival, anchoredTrain._depMin);
+      // A feeder that arrives less than 10 minutes before the train is not
+      // combined with it, so no itinerary goes back in time.
+      const combined = feederResult.itineraries.map((feeder) => ({
+        feeder,
+        itinerary: combineWithThsr(feeder, booked!.from, booked!.to, anchoredTrain),
+      }));
+      const connectingFeeders = combined
+        .filter((entry) => entry.itinerary !== null)
+        .map((entry) => entry.feeder);
+      // The check uses a feeder that is in the THSR itineraries when there is
+      // one. Among them it uses the largest conservative buffer, not the
+      // fastest point estimate. See pickBookedFeeder. A check on a feeder that
+      // does not connect, next to an itinerary that does, is a contradiction.
+      // The order of feederResult.itineraries does not change.
+      const checkCandidates =
+        connectingFeeders.length > 0 ? connectingFeeders : feederResult.itineraries;
+      const bestFeeder =
+        pickBookedFeeder(checkCandidates, departMin, anchoredTrain._depMin) ?? fastestFeeder;
+      if (bestFeeder !== fastestFeeder) {
+        const firstRide = bestFeeder.legs.find((leg) => leg.type === 'ride');
+        warnings.push(
+          `booked_thsr_check 採${
+            connectingFeeders.length > 0 ? '可銜接已訂班次的方案中' : ''
+          }保守抵達最早的接駁方案（${
+            firstRide?.routeName ?? '步行'
+          }，單點約 ${bestFeeder.total_min} 分），不是單點最快的方案（約 ${fastestFeeder.total_min} 分）。`
+        );
+      }
+      const feederArrival = departMin + bestFeeder.total_min;
+      // The risk class uses the conservative end of the feeder arrival range.
+      // That end includes the full estimated headway, so there is no second
+      // downgrade for a long headway.
+      const [feederOptimisticMin, feederConservativeMin] = bestFeeder.total_min_range;
+      const assessment = assessBookedThsr(feederArrival, anchoredTrain._depMin, {
+        earliest: departMin + feederOptimisticMin,
+        latest: feederConservativeMin === null ? null : departMin + feederConservativeMin,
+      });
+      check.feeder_arrival_time = formatHHMM(feederArrival);
+      check.feeder_arrival_time_range = bestFeeder.arrival_time_range;
+      check.buffer_min = assessment.buffer_min;
+      check.buffer_min_range = assessment.buffer_min_range;
+      check.risk_level = assessment.risk_level;
+      check.suggested_action = assessment.suggested_action;
       const longEstimatedHeadway = bestFeeder.legs.some(
         (leg) =>
           leg.type === 'ride' &&
           leg.time_source === 'estimated' &&
           (leg.estimated_headway_min ?? 0) > 20
       );
-      const adjustedAssessment = downgradeForUncertainWait(assessment, longEstimatedHeadway);
-      check.feeder_arrival_time = formatHHMM(feederArrival);
-      check.buffer_min = adjustedAssessment.buffer_min;
-      check.risk_level = adjustedAssessment.risk_level;
-      check.suggested_action = adjustedAssessment.suggested_action;
       if (longEstimatedHeadway) {
-        warnings.push('接駁等待為班距估算（估計班距超過 20 分），實際候車時間不確定，風險已下調。');
+        warnings.push(
+          '接駁等待為班距估算（估計班距超過 20 分），實際候車時間不確定；風險等級已依 buffer_min_range 的保守端判定。'
+        );
       }
       if (bookedDayOffset !== 0) {
         warnings.push('訂位日期與出發日期不同，buffer 與總行程已按日期差計算。');
@@ -4118,15 +4159,13 @@ export class TdxApiClient {
       warnings.push('高鐵段採表定時刻與餘位，非逐車次即時誤點。');
       warnings.push('轉乘次數已計入高鐵段（接駁段有搭乘時，高鐵算一次轉乘）。');
 
-      // A feeder that arrives less than 10 minutes before the train is not
-      // combined with it, so no itinerary goes back in time.
-      const itineraries = feederResult.itineraries
-        .map((feeder) => combineWithThsr(feeder, booked!.from, booked!.to, anchoredTrain))
+      const itineraries = combined
+        .map((entry) => entry.itinerary)
         .filter((itinerary): itinerary is PlanItinerary => itinerary !== null);
       if (itineraries.length > 0) {
-        if (adjustedAssessment.buffer_min > MAX_SCHEDULED_WAIT_MIN) {
+        if (assessment.buffer_min > MAX_SCHEDULED_WAIT_MIN) {
           warnings.push(
-            `依此出發時間，抵達高鐵站後需等候約 ${adjustedAssessment.buffer_min} 分鐘才發車，可延後出發。`
+            `依此出發時間，抵達高鐵站後需等候約 ${assessment.buffer_min} 分鐘才發車，可延後出發。`
           );
         }
         noteItineraries(itineraries);
@@ -4140,7 +4179,11 @@ export class TdxApiClient {
       }
 
       let alternatives: any[] = [];
-      const arrivalOnBookedDate = feederArrival - bookedDayOffset * 1440;
+      // The other trains are the trains after the earliest point arrival of
+      // each feeder. The feeder of the check can be a slower one, and its
+      // arrival must not hide a train that the fastest feeder gets.
+      const earliestFeederArrival = departMin + fastestFeeder.total_min;
+      const arrivalOnBookedDate = earliestFeederArrival - bookedDayOffset * 1440;
       try {
         // A feeder that arrives after the booked date has no later train on it.
         const rail =
@@ -4160,7 +4203,7 @@ export class TdxApiClient {
             const dep = parseClock(t.departure_time);
             return (
               dep !== undefined &&
-              thsrConnectionWait(feederArrival, dep + bookedDayOffset * 1440) !== null
+              thsrConnectionWait(earliestFeederArrival, dep + bookedDayOffset * 1440) !== null
             );
           })
           .slice(0, 3)
@@ -4174,21 +4217,33 @@ export class TdxApiClient {
       } catch {
         warnings.push('高鐵其他班次查詢失敗，請自行查詢改搭班次。');
       }
+      const earliestArrivalText = `單點最快的接駁方案（${formatHHMM(earliestFeederArrival)} 抵達）`;
       const alternativeText =
         alternatives.length > 0
-          ? `接駁抵達後可銜接的其他班次：${alternatives
+          ? `${earliestArrivalText}之後可銜接的其他班次：${alternatives
               .map((t) => `${t.train_no}（${t.departure_time}）`)
               .join('、')}`
-          : '當日查無接駁抵達後可銜接的其他班次';
-      const missed = adjustedAssessment.buffer_min < 0;
+          : `當日查無${earliestArrivalText}之後可銜接的其他班次`;
+      // Three cases. The train is missed only when the optimistic arrival is
+      // also after the departure. A late point estimate with an optimistic
+      // arrival before the departure is not stated as a missed train.
+      const optimisticBuffer = assessment.buffer_min_range[1];
+      const scenario =
+        assessment.buffer_min >= 0 ? 'short' : optimisticBuffer < 0 ? 'missed' : 'point_late';
       check.risk_level = 'at_risk';
-      check.suggested_action = missed
-        ? `接駁抵達時已錯過已訂班次，建議改搭其他班次；${alternativeText}。`
-        : `接駁抵達時間距高鐵開車不足 ${THSR_MIN_TRANSFER_MIN} 分鐘，無法安全銜接；${alternativeText}。`;
+      check.suggested_action =
+        scenario === 'missed'
+          ? `接駁抵達時已錯過已訂班次，建議改搭其他班次；${alternativeText}。`
+          : scenario === 'point_late'
+          ? `單點估計接駁會比已訂班次開車晚 ${-assessment.buffer_min} 分抵達，很可能趕不上；` +
+            `樂觀情境仍可在開車前 ${optimisticBuffer} 分抵達。建議改搭更早接駁或改搭其他班次；${alternativeText}。`
+          : `接駁抵達時間距高鐵開車不足 ${THSR_MIN_TRANSFER_MIN} 分鐘，無法安全銜接；${alternativeText}。`;
       if (alternatives.length > 0) check.alternative_trains = alternatives;
       warnings.push(
-        missed
+        scenario === 'missed'
           ? '接駁抵達時間晚於已訂高鐵開車時間，未提供高鐵行程；itineraries 只列接駁段。'
+          : scenario === 'point_late'
+          ? '接駁的單點估計抵達時間晚於已訂高鐵開車時間（樂觀情境仍可能在開車前抵達），未提供高鐵行程；itineraries 只列接駁段。'
           : `接駁抵達時間距高鐵開車不足 ${THSR_MIN_TRANSFER_MIN} 分鐘，未提供高鐵行程；itineraries 只列接駁段。`
       );
       noteItineraries(feederResult.itineraries);

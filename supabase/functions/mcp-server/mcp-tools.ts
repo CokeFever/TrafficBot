@@ -771,8 +771,16 @@ export function registerTools(mcp: any): void {
       'TRTC metro, and TRA, with up to 2 transfers and real-time first-boarding ETA. ' +
       'If the destination is an out-of-area THSR station (e.g. "高鐵台中站" / "台中"), plans a feeder to ' +
       'Nangang/Taipei/Banqiao plus the THSR train (timetable + standard/business seat status). ' +
-      'Optionally checks a booked THSR train with booked_thsr and returns buffer/risk. ' +
+      'Optionally checks a booked THSR train with booked_thsr and returns buffer/risk. When a feeder connects to the booked train ' +
+      '(its point arrival is 10 minutes or more before the departure), the check uses one of those feeders: the one with the largest conservative buffer, ' +
+      'which is not always the fastest itinerary. buffer_min_range is [conservative, optimistic] minutes before the departure. ' +
+      'This order is the opposite of total_min_range. The null value is at index 0 (the conservative end) and means that the feeder arrival has no upper bound. ' +
+      'The risk level uses the conservative end of buffer_min_range. ' +
       'Each leg is labelled realtime/scheduled/estimated. An estimated wait uses estimated_headway_min, which is a planner estimate and not an official headway. ' +
+      'Each itinerary has an arrival range: total_min_range and arrival_time_range are [optimistic, conservative], and uncertainty_basis tells what the range includes. ' +
+      'A null conservative end means no upper bound: the conservative case misses a fixed departure or the one vehicle of an upstream ETA, ' +
+      'a realtime leg used the 1-minute grace after its ETA (grace: true), ' +
+      'or its estimated-headway departure is after the 24:30 service limit. The range does not include ride-time variation. ' +
       'Metro covers the TRTC red/orange/green/blue/brown lines only (no Circular line, Airport MRT, or light rail). THSR is not per-train live delay.',
     inputSchema: {
       type: 'object',
